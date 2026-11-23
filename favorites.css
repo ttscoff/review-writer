@@ -1,0 +1,106 @@
+/* Paste into a Marked custom style.
+   Ribbons and Setapp badges from brettterpstra.com.
+   The site scopes the badge to .post dt; the preview has no .post wrapper. */
+
+.topapp {
+  color: #007fa7;
+  display: inline-block;
+  height: 0.78em;
+  line-height: 1;
+  margin: 0 0.22em 0 0;
+  position: relative;
+  vertical-align: -0.08em;
+  width: 0.78em;
+}
+
+.topapp svg {
+  display: block;
+  height: 1.38em;
+  left: 50%;
+  overflow: visible;
+  pointer-events: none;
+  position: absolute;
+  top: -0.08em;
+  transform: translateX(-50%);
+  width: 1.38em;
+}
+
+.topapp .topapp__count {
+  align-items: center;
+  color: currentColor;
+  display: flex;
+  font-family: "Klinic", "ElenaWebBasic", Georgia, "Times New Roman", Times, serif;
+  font-size: 0.62em;
+  font-weight: 600;
+  height: 100%;
+  justify-content: center;
+  left: 0;
+  letter-spacing: -0.03em;
+  line-height: 1;
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  width: 100%;
+}
+
+.topapp--newcomer {
+  color: #c6a02e;
+}
+
+.topapp--digits-2 .topapp__count {
+  font-size: 0.46em;
+}
+
+.topapp--digits-3 .topapp__count {
+  font-size: 0.36em;
+  letter-spacing: -0.06em;
+}
+
+a .topapp {
+  border-bottom: 0;
+  box-shadow: none;
+  text-decoration: none;
+}
+
+dt .setapplink,
+a.setapplink {
+  position: relative;
+  color: transparent !important;
+  font-size: 0;
+  border-bottom: 0;
+}
+
+dt .setapplink::before,
+a.setapplink::before {
+  background: transparent url("data:image/jpeg;base64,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") left top no-repeat;
+  background-size: contain;
+  content: " ";
+  display: inline-block;
+  float: none;
+  height: 15px;
+  margin-left: 5px;
+  position: relative;
+  width: 50px;
+  z-index: 1;
+}
+
+dt .setapplink:hover::before,
+a.setapplink:hover::before,
+dt .setapplink:focus::before,
+a.setapplink:focus::before {
+  width: 105px;
+  border-bottom: 0;
+  transform: scale(1.1);
+  transform-origin: 20px;
+  transition: transform 0.1s linear;
+}
+
+@media only screen and (max-width: 499px) {
+  dt .setapplink::before,
+  a.setapplink::before {
+    width: 32px;
+    height: 30px;
+    background-size: initial;
+    float: right;
+  }
+}

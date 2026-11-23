@@ -1,0 +1,958 @@
+#!/bin/sh
+# Marked runs commands with a PATH that does not include mise or Homebrew
+# Ruby, so "#!/usr/bin/env ruby" dies with "env: ruby: No such file or directory".
+ruby_bin=""
+for candidate in "$HOME"/mise/shims/ruby "$HOME"/.local/share/mise/shims/ruby /opt/homebrew/bin/ruby /usr/local/bin/ruby /usr/bin/ruby
+do
+  if [ -x "$candidate" ]; then
+    ruby_bin=$candidate
+    break
+  fi
+done
+if [ -z "$ruby_bin" ]; then
+  for candidate in "$HOME"/mise/installs/ruby/*/bin/ruby
+  do
+    if [ -x "$candidate" ]; then
+      ruby_bin=$candidate
+    fi
+  done
+fi
+if [ -z "$ruby_bin" ]; then
+  echo "review-traverse: Ruby was not found. Install it with mise or Homebrew." >&2
+  exit 1
+fi
+exec "$ruby_bin" -x "$0" "$@"
+#!ruby
+# frozen_string_literal: true
+# encoding: utf-8
+
+# Convert a favorites-style Markdown post to Traverse OPML, and that OPML
+# back to Markdown. This is the Traverse-native companion to review-opml.
+#
+#   review-traverse md2opml [POST.md|-] [OUT.opml|-]
+#   review-traverse opml2md [LIST.opml|-] [OUT.md|-]
+#
+# Omit a path, or pass "-", to use standard input or standard output.
+# Marked's Run Command action can be:
+#
+#   /Users/ttscoff/Desktop/Code/review-writer/review-traverse opml2md
+#
+# Marked passes the open file on STDIN and shows STDOUT in the preview.
+#
+# Traverse keeps the review fields on the node and the prose as children:
+#
+#   Section (type="heading")
+#     note: the intro under the heading
+#     App name
+#       _url, _topapp, _setapp, _price
+#       note: @title Link title     (only when the app link has a title)
+#       child text: one definition-list paragraph, type="body"
+#   A heading with no apps keeps @section in its note and its prose as
+#   body children, the way "To Cap It Off" is edited.
+#
+# A node is an app when it has _url, _setapp, _price, or _topapp. Its child
+# nodes are the definition paragraphs. _price is the last of those paragraphs
+# when that paragraph is the pricing line. The link title stays in the note
+# as @title because the document attributes do not include a field for it.
+#
+# The YAML front matter is stored raw in a >>METADATA<< node. Its title:
+# value is also the OPML document title. On the way back, the note is wrapped
+# in --- fences and placed at the top of the Markdown.
+#
+# Footnote definitions ([^id]:) and reference link definitions ([id]: url)
+# are stored, in their original order, in a >>FOOTER<< node and written
+# back at the end of the Markdown. Older >>FOOTNOTES<< and >>LINKS<< nodes
+# are still read. A footnote left as a child of an app is written back as
+# that definition, not as a definition item.
+#
+# @toc on the document note becomes the kramdown TOC. An outline that still
+# uses the review-opml shape (Name (url) plus @ tags in the note) is read too.
+
+require "rexml/document"
+require "securerandom"
+
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = Encoding::UTF_8
+
+TAG_LINE = /\A@(toc|section|topapp|title|setapp)\b/
+HEADING = /\A(\#{2,6})\s+(.+?)\s*\z/
+TOC_BULLET = "* Table of contents"
+TOC_IAL = /\A\{:\s*toc\s*\}\z/
+TOPAPP = /\{%\s*topapp\s+(\d+)\s*%\}/
+SETAPP_IAL = /\A\s*\{:\s*\.setapplink\s*\}/
+FOOTNOTE_START = /\A\[\^[^\]]+\]:/
+LINK_DEF = /\A\[(?!\^)[^\]]+\]:[ \t]*(?:<\S+>|\S+:\/\/\S+|\/\S+|#\S+)/
+DEFINITION_LINE = /\A[ \t]{0,3}\[.+\]:/
+DEFINITION_ID = /\A[ \t]{0,3}\[\^?[^\]]+\][ \t]*\z/
+METADATA_NODE = ">>METADATA<<"
+FOOTER_NODE = ">>FOOTER<<"
+FOOTNOTES_NODE = ">>FOOTNOTES<<"
+LINKS_NODE = ">>LINKS<<"
+
+Root = Struct.new(:title, :paragraphs, :children, :toc, :metadata, :footnotes, keyword_init: true)
+Section = Struct.new(:name, :paragraphs, :children, keyword_init: true)
+App = Struct.new(
+  :name, :url, :title, :topapp,
+  :setapp_url, :setapp_label, :setapp_title,
+  :paragraphs,
+  keyword_init: true
+)
+
+def die(message)
+  warn message
+  exit 1
+end
+
+def split_front_matter(text)
+  return ["", text] unless text.start_with?("---\n", "---\r\n")
+
+  match = text.match(/\A---\s*\r?\n(.*?)\r?\n---\s*\r?\n/m)
+  return ["", text] unless match
+
+  [match[1], match.post_match]
+end
+
+def yaml_title(yaml)
+  return nil if yaml.empty?
+
+  line = yaml[/^title:\s*(.+?)\s*$/, 1]
+  return nil unless line
+  return line[1..-2] if line.start_with?('"', "'") && line.end_with?(line[0]) && line.length >= 2
+
+  line
+end
+
+def title_from_path(path)
+  File.basename(path, ".*")
+end
+
+def xml_escape(value)
+  value.to_s
+    .gsub("&", "&amp;")
+    .gsub("<", "&lt;")
+    .gsub(">", "&gt;")
+    .gsub('"', "&quot;")
+    .gsub("\r\n", "\n")
+    .gsub("\r", "\n")
+    .gsub("\n", "&#10;")
+end
+
+def parse_link_at(source, pos)
+  return nil unless source[pos] == "["
+
+  close = source.index("](", pos)
+  return nil unless close
+
+  text = source[(pos + 1)...close]
+  index = close + 2
+  url_start = index
+  index += 1 while index < source.length && source[index] !~ /[[:space:])]/
+  url = source[url_start...index]
+  title = nil
+
+  if index < source.length && source[index].match?(/[[:space:]]/)
+    index += 1 while index < source.length && source[index].match?(/[[:space:]]/)
+    if source[index] == '"'
+      index += 1
+      title = +""
+      while index < source.length && source[index] != '"'
+        if source[index] == "\\" && index + 1 < source.length
+          title << source[index + 1]
+          index += 2
+        else
+          title << source[index]
+          index += 1
+        end
+      end
+      return nil unless source[index] == '"'
+
+      index += 1
+    end
+  end
+
+  return nil unless source[index] == ")"
+
+  { text: text, url: url, title: title, end: index + 1 }
+end
+
+def parse_term(line)
+  link = line.start_with?("[") ? parse_link_at(line, 0) : nil
+  unless link
+    return {
+      name: line.strip, url: nil, title: nil, topapp: nil,
+      setapp: nil, extra: ""
+    }
+  end
+
+  rest = line[link[:end]..]
+  topapp = nil
+  if (match = rest.match(TOPAPP))
+    topapp = match[1]
+    rest = rest.sub(TOPAPP, "")
+  end
+
+  setapp = nil
+  if (bracket = rest.index("["))
+    candidate = parse_link_at(rest, bracket)
+    if candidate
+      after = rest[candidate[:end]..]
+      if after.match?(SETAPP_IAL)
+        setapp = candidate
+        rest = "#{rest[0...bracket]}#{after.sub(SETAPP_IAL, "")}"
+      end
+    end
+  end
+
+  {
+    name: link[:text],
+    url: link[:url],
+    title: link[:title],
+    topapp: topapp,
+    setapp: setapp,
+    extra: rest.strip
+  }
+end
+
+def term_only?(line)
+  parsed = parse_term(line)
+  !parsed[:url].nil? && parsed[:extra].empty? && line.lstrip.start_with?("[")
+end
+
+def heading?(line)
+  line.match?(HEADING)
+end
+
+def toc_at?(lines, index)
+  stripped = lines[index].to_s.strip
+  stripped == TOC_BULLET || stripped.match?(TOC_IAL)
+end
+
+def app_term?(lines, index)
+  line = lines[index]
+  return false if line.nil? || line.strip.empty? || heading?(line) || toc_at?(lines, index)
+
+  cursor = index + 1
+  cursor += 1 while cursor < lines.length && lines[cursor].strip.empty?
+  return true if cursor < lines.length && lines[cursor].start_with?(": ")
+
+  own_line = (index.zero? || lines[index - 1].strip.empty?) &&
+    (index + 1 >= lines.length || lines[index + 1].strip.empty?)
+  own_line && term_only?(line)
+end
+
+def consume_toc(lines, index)
+  index += 1
+  if lines[index - 1].strip == TOC_BULLET
+    index += 1 while index < lines.length && lines[index].strip.empty?
+    index += 1 if index < lines.length && lines[index].strip.match?(TOC_IAL)
+  end
+  index
+end
+
+def parse_paragraph(lines, index)
+  buffer = []
+  while index < lines.length
+    line = lines[index]
+    break if line.strip.empty? || heading?(line) || toc_at?(lines, index) || app_term?(lines, index)
+
+    buffer << line
+    index += 1
+  end
+  [buffer.join("\n"), index]
+end
+
+def parse_app(lines, index)
+  parsed = parse_term(lines[index])
+  index += 1
+  items = []
+
+  while index < lines.length
+    line = lines[index]
+    if line.strip.empty?
+      cursor = index + 1
+      cursor += 1 while cursor < lines.length && lines[cursor].strip.empty?
+      break unless cursor < lines.length && lines[cursor].start_with?(": ")
+
+      index = cursor
+      next
+    elsif line.start_with?(": ")
+      items << line.sub(/\A:\s/, "")
+      index += 1
+    elsif !items.empty? && !heading?(line) && !toc_at?(lines, index) && !app_term?(lines, index)
+      items[-1] = "#{items[-1]}\n#{line}"
+      index += 1
+    else
+      break
+    end
+  end
+
+  app = App.new(
+    name: parsed[:name],
+    url: parsed[:url],
+    title: parsed[:title],
+    topapp: parsed[:topapp],
+    paragraphs: items.reject { |item| item.strip.empty? }
+  )
+  if parsed[:setapp]
+    app.setapp_url = parsed[:setapp][:url]
+    app.setapp_label = parsed[:setapp][:text]
+    app.setapp_title = parsed[:setapp][:title]
+  end
+  unless parsed[:extra].empty?
+    app.paragraphs.unshift(parsed[:extra])
+  end
+  [app, index]
+end
+
+def footer_line?(line)
+  line.match?(FOOTNOTE_START) || line.match?(LINK_DEF)
+end
+
+def extract_footer(text)
+  lines = text.split("\n", -1)
+  kept = []
+  footer_lines = []
+  index = 0
+
+  while index < lines.length
+    unless footer_line?(lines[index])
+      kept << lines[index]
+      index += 1
+      next
+    end
+
+    footer_lines << lines[index]
+    index += 1
+    while index < lines.length
+      line = lines[index]
+      if footer_line?(line) || line.match?(/\A[ \t]/)
+        footer_lines << line
+        index += 1
+      elsif line.strip.empty?
+        cursor = index + 1
+        cursor += 1 while cursor < lines.length && lines[cursor].strip.empty?
+        if cursor < lines.length && (footer_line?(lines[cursor]) || lines[cursor].match?(/\A[ \t]/))
+          footer_lines << line
+          index += 1
+        else
+          break
+        end
+      else
+        break
+      end
+    end
+  end
+
+  [kept.join("\n"), footer_lines.join("\n").strip]
+end
+
+def markdown_to_tree(markdown, title:)
+  yaml, body = split_front_matter(markdown.sub(/\A\uFEFF/, ""))
+  body, footer = extract_footer(body)
+  root = Root.new(
+    title: title,
+    paragraphs: [],
+    children: [],
+    toc: false,
+    metadata: yaml.strip,
+    footnotes: footer
+  )
+  stack = [root]
+  lines = body.split("\n")
+  index = 0
+
+  while index < lines.length
+    line = lines[index]
+    if line.strip.empty?
+      index += 1
+    elsif toc_at?(lines, index)
+      root.toc = true
+      index = consume_toc(lines, index)
+    elsif (match = line.match(HEADING))
+      level = match[1].length - 2
+      level = 1 if level < 1
+      stack.pop while stack.size > level
+      section = Section.new(name: match[2], paragraphs: [], children: [])
+      stack.last.children << section
+      stack.push(section)
+      index += 1
+    elsif app_term?(lines, index)
+      app, index = parse_app(lines, index)
+      stack.last.children << app
+    else
+      paragraph, index = parse_paragraph(lines, index)
+      stack.last.paragraphs << paragraph unless paragraph.strip.empty?
+    end
+  end
+
+  root
+end
+
+def tag_lines(tags)
+  lines = []
+  lines << "@toc" if tags[:toc]
+  lines << "@section" if tags[:section]
+  lines << "@topapp #{tags[:topapp]}" if tags[:topapp]
+  lines << "@title #{tags[:title]}" if tags[:title] && !tags[:title].empty?
+  if tags[:setapp_url]
+    setapp = "@setapp #{tags[:setapp_url]}"
+    if tags[:setapp_label] && !tags[:setapp_label].empty?
+      setapp = "#{setapp} | #{tags[:setapp_label]}"
+      setapp = "#{setapp} | #{tags[:setapp_title]}" if tags[:setapp_title] && !tags[:setapp_title].empty?
+    end
+    lines << setapp
+  end
+  lines
+end
+
+def note_from(tags, paragraphs)
+  parts = []
+  header = tag_lines(tags)
+  parts << header.join("\n") unless header.empty?
+  paragraphs.each { |paragraph| parts << paragraph }
+  parts.join("\n\n")
+end
+
+# The last definition paragraph is the Price field when it reads as a price.
+# A pricing line followed by more review stays with the paragraphs, so the
+# Markdown order survives the round trip.
+PRICE_LEAD = /\A(?:free\b|price\b|pricing\b|pro is\b|pro version\b|available on setapp\b|on setapp\b|only\s+\$|\$\d)/i
+PRICE_SIGNAL = /(?:\$\d|\/(?:mo\b|month\b|year\b)|one[- ]time\b|on amazon\b|on setapp\b)/i
+
+def price_paragraph?(text)
+  line = text.to_s.strip
+  return false if line.empty? || definition_paragraph?(line)
+  return true if line.match?(PRICE_LEAD) && line.length <= 400
+  line.length <= 180 && line.match?(PRICE_SIGNAL)
+end
+
+def split_price(paragraphs)
+  return [[], nil] if paragraphs.nil? || paragraphs.empty?
+  return [paragraphs, nil] unless price_paragraph?(paragraphs.last)
+
+  [paragraphs[0...-1], paragraphs.last]
+end
+
+def setapp_value(app)
+  return nil if app.setapp_url.nil? || app.setapp_url.empty?
+
+  label = app.setapp_label.to_s.strip
+  label = "#{app.name} on Setapp" if label.empty?
+  value = "#{app.setapp_url} | #{label}"
+  title = app.setapp_title.to_s.strip
+  value = "#{value} | #{title}" unless title.empty?
+  value
+end
+
+def outline_xml(text, fields, children, indent)
+  pairs = [
+    ["text", text],
+    ["created", @generated_at],
+    ["modified", @generated_at],
+    ["traverse-id", SecureRandom.uuid.upcase],
+    ["traverse-done", "false"],
+    ["traverse-expanded", "true"]
+  ]
+  fields.each do |key, value|
+    next if value.nil? || value.to_s.empty?
+
+    pairs << [key, value]
+  end
+  rendered = pairs.map { |key, value| %(#{key}="#{xml_escape(value)}") }.join(" ")
+  if children.empty?
+    "#{indent}<outline #{rendered} />"
+  else
+    "#{indent}<outline #{rendered}>\n#{children.join("\n")}\n#{indent}</outline>"
+  end
+end
+
+def emit_paragraph(text, indent)
+  outline_xml(text, [["type", "body"]], [], indent)
+end
+
+def emit_node(node, indent)
+  case node
+  when Section
+    if node.children.empty?
+      kids = node.paragraphs.map { |paragraph| emit_paragraph(paragraph, "#{indent}  ") }
+      outline_xml(node.name, [["type", "heading"], ["_note", "@section"]], kids, indent)
+    else
+      kids = node.children.map { |child| emit_node(child, "#{indent}  ") }
+      note = node.paragraphs.join("\n\n")
+      fields = [["type", "heading"]]
+      fields << ["_note", note] unless note.strip.empty?
+      outline_xml(node.name, fields, kids, indent)
+    end
+  when App
+    body, price = split_price(node.paragraphs)
+    kids = body.map { |paragraph| emit_paragraph(paragraph, "#{indent}  ") }
+    fields = []
+    fields << ["_topapp", node.topapp] if node.topapp && !node.topapp.to_s.empty?
+    fields << ["_url", node.url] if node.url && !node.url.empty?
+    setapp = setapp_value(node)
+    fields << ["_setapp", setapp] if setapp
+    fields << ["_price", price] if price && !price.strip.empty?
+    fields << ["_note", "@title #{node.title}"] if node.title && !node.title.empty?
+    outline_xml(node.name.to_s, fields, kids, indent)
+  else
+    die "Unknown node #{node.class}"
+  end
+end
+
+def attribute_def(built_in:, divider:, key:, label:, type:)
+  %(      <attribute builtIn="#{built_in}" divider="#{divider}" key="#{xml_escape(key)}" label="#{xml_escape(label)}" type="#{type}" />)
+end
+
+def tree_to_opml(root)
+  @generated_at = Time.now.utc.strftime("%Y-%m-%dT%H:%M:%S.%3NZ")
+  document_id = SecureRandom.uuid.upcase
+  divider_id = "traverse-divider-#{SecureRandom.uuid.upcase}"
+  tags = {}
+  tags[:toc] = true if root.toc
+  children = []
+  unless root.metadata.to_s.strip.empty?
+    children << outline_xml(METADATA_NODE, [["_note", root.metadata.strip]], [], "      ")
+  end
+  children.concat(root.children.map { |child| emit_node(child, "      ") })
+  unless root.footnotes.to_s.strip.empty?
+    children << outline_xml(FOOTER_NODE, [["_note", root.footnotes.strip]], [], "      ")
+  end
+  root_note = note_from(tags, root.paragraphs)
+  root_fields = root_note.strip.empty? ? [] : [["_note", root_note]]
+  root_outline = outline_xml(root.title, root_fields, children, "    ")
+  attributes = [
+    attribute_def(built_in: "true", divider: "false", key: "type", label: "Type", type: "lookup"),
+    attribute_def(built_in: "false", divider: "false", key: "_topapp", label: "Seen Times", type: "string"),
+    attribute_def(built_in: "false", divider: "false", key: "_url", label: "URL", type: "string"),
+    attribute_def(built_in: "false", divider: "false", key: "_setapp", label: "Setapp URL", type: "string"),
+    attribute_def(built_in: "false", divider: "false", key: "_price", label: "Price", type: "string"),
+    attribute_def(built_in: "false", divider: "true", key: divider_id, label: "Divider", type: "string"),
+    attribute_def(built_in: "true", divider: "false", key: "_note", label: "Note", type: "string")
+  ].join("\n")
+  <<~XML
+    <?xml version="1.0" encoding="UTF-8"?>
+    <opml version="2.0">
+      <head>
+        <title>#{xml_escape(root.title)}</title>
+        <traverse-document-id>#{document_id}</traverse-document-id>
+        <numberingStyle>none</numberingStyle>
+        <numberingLevels>all</numberingLevels>
+        <attributes>
+    #{attributes}
+        </attributes>
+      </head>
+      <body>
+    #{root_outline}
+      </body>
+    </opml>
+  XML
+end
+
+def parse_tag_header(note)
+  lines = note.to_s.gsub("\r\n", "\n").split("\n")
+  tags = {}
+  index = 0
+  while index < lines.length && (lines[index].strip.empty? || lines[index].match?(TAG_LINE))
+    line = lines[index].strip
+    case line
+    when "@toc"
+      tags[:toc] = true
+    when "@section"
+      tags[:section] = true
+    when /\A@topapp[:\s]+(\d+)\s*\z/
+      tags[:topapp] = Regexp.last_match(1)
+    when /\A@title\s+(.*)\z/
+      tags[:title] = Regexp.last_match(1).strip
+    when /\A@setapp\s+(\S+)\s*(?:\|\s*(.*))?\z/
+      tags[:setapp_url] = Regexp.last_match(1)
+      rest = Regexp.last_match(2)
+      if rest
+        label, setapp_title = rest.split(/\s*\|\s*/, 2)
+        tags[:setapp_label] = label&.strip
+        tags[:setapp_title] = setapp_title&.strip
+      end
+    end
+    index += 1
+  end
+  paragraphs = lines[index..].join("\n").split(/\n\n/).map(&:strip).reject(&:empty?)
+  [tags, paragraphs]
+end
+
+def present_attr?(element, key)
+  value = element.attributes[key]
+  !value.nil? && !value.to_s.strip.empty?
+end
+
+def parse_setapp_value(value)
+  raw = value.to_s.strip
+  return {} if raw.empty?
+
+  url, rest = raw.split(/\s*\|\s*/, 2)
+  label = nil
+  title = nil
+  if rest
+    label, title = rest.split(/\s*\|\s*/, 2)
+    label = label.to_s.strip
+    label = nil if label.empty?
+    title = title.to_s.strip
+    title = nil if title.nil? || title.empty?
+  end
+  { setapp_url: url, setapp_label: label, setapp_title: title }
+end
+
+def app_element?(element, tags)
+  return true if present_attr?(element, "_url") || present_attr?(element, "_setapp") ||
+    present_attr?(element, "_price") || present_attr?(element, "_topapp")
+  return false if tags[:section] || element.attributes["type"].to_s == "heading"
+
+  return true if tags[:topapp] || tags[:setapp_url]
+
+  element.attributes["text"].to_s.strip.match?(/\A.+\s+\(https?:\/\/[^)]+\)\s*\z/)
+end
+
+def structural_child?(element)
+  tags, = parse_tag_header(outline_note(element))
+  return true if app_element?(element, tags)
+  return true if tags[:section] || element.attributes["type"].to_s == "heading"
+
+  element.elements.to_a("outline").any? { |child| structural_child?(child) }
+end
+
+def paragraph_chunks(element)
+  chunks = []
+  text = element.attributes["text"].to_s.strip
+  _tags, note_paragraphs = parse_tag_header(outline_note(element))
+  if text.match?(DEFINITION_ID)
+    chunks << attach_definition("#{text}:", note_paragraphs.join("\n\n"))
+  else
+    chunks << text unless text.empty?
+    note_paragraphs.each { |paragraph| chunks << paragraph }
+  end
+  element.elements.to_a("outline").each { |child| chunks.concat(paragraph_chunks(child)) }
+  chunks.reject { |chunk| chunk.nil? || chunk.strip.empty? }
+end
+
+def app_from_element(element, tags, note_paragraphs)
+  name = element.attributes["text"].to_s.strip
+  name = name.sub(/\s+@topapp[:\s]+\d+\s*\z/, "")
+  url = element.attributes["_url"].to_s.strip
+  url = nil if url.empty?
+  if url.nil? && (match = name.match(/\A(.*)\s+\((https?:\/\/[^)]+)\)\s*\z/))
+    name = match[1].strip
+    url = match[2]
+  end
+
+  topapp = element.attributes["_topapp"].to_s.strip
+  topapp = nil if topapp.empty?
+  topapp ||= tags[:topapp]
+  if (inline = element.attributes["text"].to_s.match(/@topapp[:\s]+(\d+)/))
+    topapp ||= inline[1]
+  end
+
+  setapp = parse_setapp_value(element.attributes["_setapp"])
+  if setapp[:setapp_url].nil?
+    setapp = {
+      setapp_url: tags[:setapp_url],
+      setapp_label: tags[:setapp_label],
+      setapp_title: tags[:setapp_title]
+    }
+  end
+
+  paragraphs = note_paragraphs.dup
+  element.elements.to_a("outline").each { |child| paragraphs.concat(paragraph_chunks(child)) }
+  price = element.attributes["_price"].to_s.strip
+  paragraphs << price if !price.empty? && paragraphs.last.to_s.strip != price
+
+  App.new(
+    name: name,
+    url: url,
+    title: tags[:title],
+    topapp: topapp,
+    setapp_url: setapp[:setapp_url],
+    setapp_label: setapp[:setapp_label],
+    setapp_title: setapp[:setapp_title],
+    paragraphs: paragraphs
+  )
+end
+
+def node_from_element(element)
+  tags, note_paragraphs = parse_tag_header(outline_note(element))
+  return app_from_element(element, tags, note_paragraphs) if app_element?(element, tags)
+
+  paragraphs = note_paragraphs.dup
+  children = []
+  element.elements.to_a("outline").each do |child|
+    if structural_child?(child)
+      children << node_from_element(child)
+    else
+      paragraphs.concat(paragraph_chunks(child))
+    end
+  end
+  Section.new(
+    name: element.attributes["text"].to_s.strip,
+    paragraphs: paragraphs,
+    children: children
+  )
+end
+
+def outline_note(element)
+  (element.attributes["_note"] || element.attributes["note"]).to_s.gsub("\r\n", "\n")
+end
+
+def indent_block(text)
+  text.to_s.split("\n").map { |line| line.strip.empty? ? "" : "    #{line.strip}" }.join("\n")
+end
+
+def attach_definition(label, body)
+  return label if body.to_s.strip.empty?
+
+  lines = body.split("\n")
+  first = lines.shift.to_s.strip
+  rest = lines.map { |line| line.strip.empty? ? "" : "    #{line.strip}" }
+  ["#{label} #{first}".rstrip, *rest].join("\n")
+end
+
+def footer_child_block(element)
+  text = element.attributes["text"].to_s.strip
+  note = outline_note(element).strip
+  nested = element.elements.to_a("outline").filter_map { |child| footer_child_block(child) }
+  body = ([note] + nested).reject(&:empty?).join("\n\n")
+  if text.match?(DEFINITION_ID)
+    return attach_definition("#{text}:", body)
+  end
+  if text.match?(DEFINITION_LINE)
+    return body.empty? ? text : "#{text}\n#{indent_block(body)}"
+  end
+
+  [text, body].reject(&:empty?).join("\n\n")
+end
+
+def footer_blocks(element)
+  blocks = []
+  note = outline_note(element).strip
+  blocks << note unless note.empty?
+  element.elements.to_a("outline").each do |child|
+    block = footer_child_block(child)
+    blocks << block unless block.nil? || block.empty?
+  end
+  blocks
+end
+
+def partition_special(elements)
+  metadata = ""
+  footer_parts = []
+  rest = []
+  elements.each do |element|
+    case element.attributes["text"].to_s.strip
+    when METADATA_NODE
+      metadata = outline_note(element).strip
+    when FOOTER_NODE, FOOTNOTES_NODE, LINKS_NODE
+      footer_parts.concat(footer_blocks(element))
+    else
+      rest << element
+    end
+  end
+  [metadata, footer_parts.join("\n\n"), rest]
+end
+
+def opml_to_tree(xml)
+  document = REXML::Document.new(xml.sub(/\A\uFEFF/, ""))
+  title = document.elements["opml/head/title"]&.text.to_s.strip
+  title = "Untitled" if title.empty?
+  outlines = document.elements.to_a("opml/body/outline")
+  die "OPML body has no outlines" if outlines.empty?
+
+  if outlines.length == 1 && outlines[0].elements.to_a("outline").any?
+    root_element = outlines[0]
+    root_title = root_element.attributes["text"].to_s.strip
+    title = root_title unless root_title.empty?
+    tags, paragraphs = parse_tag_header(outline_note(root_element))
+    metadata, footnotes, content = partition_special(root_element.elements.to_a("outline"))
+    Root.new(
+      title: title,
+      paragraphs: paragraphs,
+      children: content.map { |child| node_from_element(child) },
+      toc: tags[:toc] ? true : false,
+      metadata: metadata,
+      footnotes: footnotes
+    )
+  else
+    metadata, footnotes, content = partition_special(outlines)
+    Root.new(
+      title: title,
+      paragraphs: [],
+      children: content.map { |child| node_from_element(child) },
+      toc: false,
+      metadata: metadata,
+      footnotes: footnotes
+    )
+  end
+end
+
+def format_link(text, url, title)
+  return text.to_s if url.nil? || url.empty?
+
+  if title && !title.empty?
+    escaped = title.gsub("\\", "\\\\").gsub('"', '\"')
+    %([#{text}](#{url} "#{escaped}"))
+  else
+    "[#{text}](#{url})"
+  end
+end
+
+def emit_term(app)
+  parts = [format_link(app.name, app.url, app.title)]
+  parts << "{% topapp #{app.topapp} %}" if app.topapp
+  if app.setapp_url
+    label = app.setapp_label
+    label = "#{app.name} on Setapp" if label.nil? || label.empty?
+    parts << "#{format_link(label, app.setapp_url, app.setapp_title)}{:.setapplink}"
+  end
+  parts.join(" ")
+end
+
+def emit_def_item(paragraph)
+  first, *rest = paragraph.split("\n", -1)
+  [": #{first}", *rest].join("\n")
+end
+
+def definition_paragraph?(paragraph)
+  paragraph.to_s.match?(DEFINITION_LINE)
+end
+
+def emit_app(app)
+  prose, definitions = app.paragraphs.partition { |paragraph| !definition_paragraph?(paragraph) }
+  lines = [emit_term(app)]
+  if prose.empty?
+    lines << ": " if definitions.empty?
+  else
+    prose.each { |paragraph| lines << emit_def_item(paragraph) }
+  end
+  blocks = [lines.join("\n")]
+  definitions.each { |paragraph| blocks << paragraph.strip }
+  blocks.join("\n\n")
+end
+
+def emit_section(section, level)
+  parts = ["#{"#" * level} #{section.name}"]
+  parts << section.paragraphs.join("\n\n") unless section.paragraphs.empty?
+  section.children.each do |child|
+    parts << (child.is_a?(Section) ? emit_section(child, level + 1) : emit_app(child))
+  end
+  parts.reject { |part| part.nil? || part.empty? }.join("\n\n")
+end
+
+def fence_metadata(yaml)
+  yaml = yaml.to_s.strip
+  return "" if yaml.empty?
+  yaml = "---\n#{yaml}" unless yaml.start_with?("---")
+  yaml = "#{yaml}\n---" unless yaml.match?(/\n---\s*\z/)
+  "#{yaml}\n"
+end
+
+def tree_to_markdown(root)
+  parts = []
+  parts << root.paragraphs.join("\n\n") unless root.paragraphs.empty?
+  parts << "#{TOC_BULLET}\n{:toc}" if root.toc
+  root.children.each do |child|
+    parts << (child.is_a?(Section) ? emit_section(child, 3) : emit_app(child))
+  end
+  body = parts.reject { |part| part.nil? || part.empty? }.join("\n\n")
+  notes = root.footnotes.to_s.strip
+  meta = fence_metadata(root.metadata)
+
+  output = +""
+  unless meta.empty?
+    output << meta
+    output << "\n" unless meta.end_with?("\n")
+  end
+  unless body.empty?
+    output << body
+    output << "\n" unless body.end_with?("\n")
+  end
+  unless notes.empty?
+    output << "\n" unless output.empty? || output.end_with?("\n\n")
+    output << notes
+    output << "\n" unless notes.end_with?("\n")
+  end
+  output << "\n" if output.empty?
+  output
+end
+
+def read_input(path)
+  raw = if path.nil? || path == "-"
+    $stdin.binmode.read
+  else
+    die "No such file: #{path}" unless File.file?(path)
+    File.binread(path)
+  end
+  raw = raw.byteslice(3..) if raw.byteslice(0, 3) == "\xEF\xBB\xBF".b
+  raw.force_encoding("UTF-8")
+  die "Input is not valid UTF-8: #{path}" unless raw.valid_encoding?
+
+  raw
+end
+
+def write_output(path, text)
+  if path.nil? || path == "-"
+    $stdout.write(text)
+  else
+    File.write(path, text)
+  end
+end
+
+def usage
+  <<~HELP
+    Usage:
+      review-traverse md2opml [POST.md|-] [OUT.opml|-]
+      review-traverse opml2md [LIST.opml|-] [OUT.md|-]
+
+    Omit a path, or pass "-", for standard input or standard output.
+    Marked Custom Preprocessor command:
+      review-traverse opml2md
+
+    Markdown sections (###, ####) become Traverse headings. Each linked
+    definition list becomes an app node: the name is the node text, and
+    URL, Seen Times, Setapp URL, and Price are attributes. Review
+    paragraphs are child nodes with type="body". YAML front matter
+    is kept in >>METADATA<< and reference definitions plus footnotes in
+    >>FOOTER<<. Both are restored when converting back to Markdown.
+  HELP
+end
+
+def stream_path(path)
+  return nil if path.nil? || path == "-"
+
+  path
+end
+
+def stdin_title
+  origin = ENV["MARKED_PATH"]
+  origin = nil if origin.nil? || origin.empty?
+  origin.nil? ? "Untitled" : title_from_path(origin)
+end
+
+command = ARGV.shift
+input_path = stream_path(ARGV.shift)
+output_path = stream_path(ARGV.shift)
+
+if input_path.nil? && $stdin.tty?
+  die usage
+end
+
+begin
+  case command
+  when "md2opml"
+    markdown = read_input(input_path)
+    yaml, = split_front_matter(markdown.sub(/\A\uFEFF/, ""))
+    title = yaml_title(yaml)
+    title = input_path.nil? ? stdin_title : title_from_path(input_path) if title.nil? || title.empty?
+    write_output(output_path, tree_to_opml(markdown_to_tree(markdown, title: title)))
+  when "opml2md"
+    write_output(output_path, tree_to_markdown(opml_to_tree(read_input(input_path))))
+  else
+    die usage
+  end
+rescue REXML::ParseException => error
+  die "Could not read OPML: #{error.message.lines.first&.strip}"
+end

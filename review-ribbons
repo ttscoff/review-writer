@@ -1,0 +1,92 @@
+#!/bin/sh
+# Marked runs commands with a PATH that does not include mise or Homebrew Ruby.
+ruby_bin=""
+for candidate in "$HOME"/mise/shims/ruby "$HOME"/.local/share/mise/shims/ruby /opt/homebrew/bin/ruby /usr/local/bin/ruby /usr/bin/ruby
+do
+  if [ -x "$candidate" ]; then
+    ruby_bin=$candidate
+    break
+  fi
+done
+if [ -z "$ruby_bin" ]; then
+  for candidate in "$HOME"/mise/installs/ruby/*/bin/ruby
+  do
+    if [ -x "$candidate" ]; then
+      ruby_bin=$candidate
+    fi
+  done
+fi
+if [ -z "$ruby_bin" ]; then
+  echo "review-ribbons: Ruby was not found. Install it with mise or Homebrew." >&2
+  exit 1
+fi
+exec "$ruby_bin" -x "$0" "$@"
+#!ruby
+# frozen_string_literal: true
+# encoding: utf-8
+
+# Turn {% topapp N %} into the favorites ribbon used on brettterpstra.com.
+# Ribbon and Setapp CSS lives in favorites.css, for a Marked custom style.
+# Reads Markdown on STDIN and writes Markdown on STDOUT.
+
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = Encoding::UTF_8
+
+RIBBON = "M18.8 8A6.8 6.8 0 1 0 8 13.487v10.262l4-3.755 4 3.755V13.487A6.788 6.788 0 0 0 18.8 8zM15 21.438l-3-2.816-3 2.816v-7.345a6.72 6.72 0 0 0 6 0zM12 13.8A5.8 5.8 0 1 1 17.8 8a5.806 5.806 0 0 1-5.8 5.8z"
+
+def ribbon(count)
+  title = if count == 1
+    "Newcomer! Featured for the first time"
+  else
+    "This app has appeared in Brett's favorites #{count} times"
+  end
+  digits = [count.to_s.length, 3].min
+  newcomer = count == 1 ? " topapp--newcomer" : ""
+  %(<span class="topapp topapp--digits-#{digits}#{newcomer}" title="#{title}" aria-label="#{title}"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="#{RIBBON}"></path></svg><span class="topapp__count" aria-hidden="true">#{count}</span></span>)
+end
+
+def convert_outside_code(text)
+  out = +""
+  index = 0
+  while index < text.length
+    if text[index] == "`" || text[index] == "~"
+      fence = text[index..].match(/\A(`{3,}|~{3,})/)
+      if fence
+        close_at = text.index(fence[1], index + fence[1].length)
+        if close_at
+          finish = close_at + fence[1].length
+          out << text[index...finish]
+          index = finish
+          next
+        end
+      end
+      inline = text[index..].match(/\A`[^`\n]+`/)
+      if inline
+        out << inline[0]
+        index += inline[0].length
+        next
+      end
+    end
+
+    tag = text[index..].match(/\A\{%\s*topapp\s+(\d+)\s*%\}/)
+    if tag
+      out << ribbon(tag[1].to_i)
+      index += tag[0].length
+      next
+    end
+
+    out << text[index]
+    index += 1
+  end
+  out
+end
+
+raw = $stdin.binmode.read
+raw = raw.byteslice(3..) if raw.byteslice(0, 3) == "\xEF\xBB\xBF".b
+raw.force_encoding("UTF-8")
+unless raw.valid_encoding?
+  warn "review-ribbons: Input is not valid UTF-8"
+  exit 1
+end
+
+$stdout.write(convert_outside_code(raw))
