@@ -1,0 +1,683 @@
+#!/bin/sh
+# Marked runs commands with a PATH that does not include mise or Homebrew
+# Ruby, so "#!/usr/bin/env ruby" dies with "env: ruby: No such file or directory".
+ruby_bin=""
+for candidate in "$HOME"/mise/shims/ruby "$HOME"/.local/share/mise/shims/ruby /opt/homebrew/bin/ruby /usr/local/bin/ruby /usr/bin/ruby
+do
+  if [ -x "$candidate" ]; then
+    ruby_bin=$candidate
+    break
+  fi
+done
+if [ -z "$ruby_bin" ]; then
+  for candidate in "$HOME"/mise/installs/ruby/*/bin/ruby
+  do
+    if [ -x "$candidate" ]; then
+      ruby_bin=$candidate
+    fi
+  done
+fi
+if [ -z "$ruby_bin" ]; then
+  echo "review-outline: Ruby was not found. Install it with mise or Homebrew." >&2
+  exit 1
+fi
+exec "$ruby_bin" -x "$0" "$@"
+#!ruby
+# frozen_string_literal: true
+# encoding: utf-8
+
+# Build the horizontal favorites outline from a Traverse OPML file.
+#
+#   review-outline [LIST.opml] [OUT.html]
+#
+# Defaults, when a path is omitted:
+#
+#   ~/Library/Mobile Documents/.../bretts-favorites-2026-clean-2.opml
+#   ~/Sites/dev/bt/source/_includes/favorites-outline.html
+#
+# The include is HTML. Drop it in a Jekyll page with:
+#
+#   {% include favorites-outline.html %}
+#
+# {% kbd %} tags in the review text are rendered here with the site's
+# plugins/kbd_tag.rb and the kbd: settings in _config.yml. Other Liquid
+# stays escaped, because this file is included as HTML.
+#
+# Re-run this after editing the outline. Categories, apps, ribbons,
+# Setapp badges, prices, and review text all come from the OPML.
+
+require "rexml/document"
+require "cgi"
+require "liquid"
+require "yaml"
+
+SITE_ROOT = File.expand_path("~/Sites/dev/bt")
+require File.join(SITE_ROOT, "plugins/kbd_tag.rb")
+
+module OutlineKbd
+  class Site
+    def initialize(config)
+      @config = config
+    end
+    attr_reader :config
+  end
+
+  def self.kbd_settings
+    text = File.read(File.join(SITE_ROOT, "_config.yml"))
+    block = text[/^kbd:\n((?:[ \t]+.*\n)*)/]
+    return {} unless block
+
+    YAML.safe_load("kbd:\n#{block}")["kbd"] || {}
+  end
+
+  CONTEXT = Liquid::Context.new({}, {}, { site: Site.new("kbd" => kbd_settings) })
+  # A combo written as {% cmd shift p %} is the same tag with the name left off.
+  PATTERN = /\{%\s*kbd\s+(.*?)\s*%\}|\{%\s+((?:comm(?:and)?|cmd|clover|cont(?:rol)?|ctr?l|opt(?:ion)?|alt|shift|func(?:tion)?|fn|hyper|click)(?:\s+\S+)*)\s*%\}/i
+
+  def self.render(markup)
+    Jekyll::KBDTag.send(:new, "kbd", markup, Liquid::ParseContext.new).render(CONTEXT)
+  end
+end
+
+Encoding.default_external = Encoding::UTF_8
+Encoding.default_internal = Encoding::UTF_8
+
+DEFAULT_OPML = File.expand_path("~/Library/Mobile Documents/com~apple~CloudDocs/Traverse/Traverse outlines/bretts-favorites-2026-clean-2.opml")
+DEFAULT_OUT = File.expand_path("~/Sites/dev/bt/source/_includes/favorites-outline.html")
+
+RIBBON = "M18.8 8A6.8 6.8 0 1 0 8 13.487v10.262l4-3.755 4 3.755V13.487A6.788 6.788 0 0 0 18.8 8zM15 21.438l-3-2.816-3 2.816v-7.345a6.72 6.72 0 0 0 6 0zM12 13.8A5.8 5.8 0 1 1 17.8 8a5.806 5.806 0 0 1-5.8 5.8z"
+
+Category = Struct.new(:name, :slug, :kind, :intro, :groups, :apps, keyword_init: true)
+Group = Struct.new(:name, :intro, :apps, keyword_init: true)
+App = Struct.new(:name, :slug, :url, :title, :topapp, :setapp_url, :setapp_label, :price, :promo, :paragraphs, keyword_init: true)
+
+def die(message)
+  warn message
+  exit 1
+end
+
+def read_opml(path)
+  raw = File.binread(path)
+  raw = raw.byteslice(3..) if raw.byteslice(0, 3) == "\xEF\xBB\xBF".b
+  raw.force_encoding("UTF-8")
+  die "Input is not valid UTF-8: #{path}" unless raw.valid_encoding?
+  REXML::Document.new(raw)
+rescue REXML::ParseException => error
+  die "Could not read OPML: #{error.message.lines.first&.strip}"
+end
+
+def note_of(element)
+  (element.attributes["_note"] || element.attributes["note"]).to_s.gsub("\r\n", "\n")
+end
+
+def special?(element)
+  element.attributes["text"].to_s.strip.match?(/\A>>.+<<\z/)
+end
+
+def section_note?(note)
+  note.to_s.lines.any? { |line| line.strip.match?(/\A@section\b/) }
+end
+
+def heading?(element)
+  return false if special?(element)
+  element.attributes["type"].to_s == "heading" || section_note?(note_of(element))
+end
+
+def present?(element, key)
+  value = element.attributes[key]
+  !value.nil? && !value.to_s.strip.empty?
+end
+
+def app?(element)
+  return false if special?(element) || heading?(element)
+  present?(element, "_url") || present?(element, "_setapp") || present?(element, "_price") || present?(element, "_topapp")
+end
+
+def paragraphs_of(text)
+  text.to_s.gsub("\r\n", "\n").gsub(/[ \t]*\n[ \t]*/, "\n").split(/\n{2,}/).map(&:strip).reject(&:empty?)
+end
+
+def prose_note(note)
+  lines = note.to_s.lines.reject { |line| line.strip.match?(/\A@(section|toc|title|topapp|setapp)\b/) }
+  paragraphs_of(lines.join)
+end
+
+def parse_setapp(value)
+  raw = value.to_s.strip
+  return [nil, nil] if raw.empty?
+  url, rest = raw.split(/\s*\|\s*/, 2)
+  label = rest.to_s.split(/\s*\|\s*/, 2).first.to_s.strip
+  label = nil if label.empty?
+  [url, label]
+end
+
+def title_from(note)
+  line = note.to_s.lines.map(&:strip).find { |item| item.match?(/\A@title\s+/) }
+  line&.sub(/\A@title\s+/, "")
+end
+
+def slugify(text)
+  text.to_s.downcase.gsub(/[^a-z0-9]+/, "-").gsub(/\A-|-\z/, "")
+end
+
+def unique_slug(text, used)
+  base = slugify(text)
+  base = "item" if base.empty?
+  slug = base
+  n = 2
+  while used.include?(slug)
+    slug = "#{base}-#{n}"
+    n += 1
+  end
+  used << slug
+  slug
+end
+
+def child_paragraphs(element, price)
+  paras = []
+  element.elements.each("outline") do |child|
+    next if special?(child) || heading?(child) || app?(child)
+    text = child.attributes["text"].to_s.strip
+    note = prose_note(note_of(child))
+    [text, *note].each do |para|
+      next if para.nil? || para.empty? || para == price
+      paras << para
+    end
+  end
+  paras
+end
+
+def app_from(element, used)
+  price = element.attributes["_price"].to_s.strip
+  price = nil if price.empty?
+  promo = element.attributes["_promo"].to_s.strip
+  promo = nil if promo.empty?
+  setapp_url, setapp_label = parse_setapp(element.attributes["_setapp"])
+  name = element.attributes["text"].to_s.strip
+  url = element.attributes["_url"].to_s.strip
+  url = nil if url.empty?
+  topapp = element.attributes["_topapp"].to_s.strip
+  topapp = nil unless topapp.match?(/\A\d+\z/)
+  App.new(
+    name: name,
+    slug: unique_slug(name, used),
+    url: url,
+    title: title_from(note_of(element)),
+    topapp: topapp,
+    setapp_url: setapp_url,
+    setapp_label: setapp_label,
+    price: price,
+    promo: promo,
+    paragraphs: child_paragraphs(element, price)
+  )
+end
+
+def category_from(element, used_slugs, used_apps)
+  intro = prose_note(note_of(element))
+  apps = []
+  groups = []
+  element.elements.each("outline") do |child|
+    next if special?(child)
+    if heading?(child)
+      groups << category_from(child, used_slugs, used_apps)
+    elsif app?(child)
+      apps << app_from(child, used_apps)
+    else
+      text = child.attributes["text"].to_s.strip
+      intro << text unless text.empty? || text == "@section"
+      intro.concat(prose_note(note_of(child)))
+    end
+  end
+  kind = if section_note?(note_of(element)) && apps.empty? && groups.empty?
+    "section"
+  elsif apps.empty? && groups.empty?
+    "section"
+  else
+    "apps"
+  end
+  Category.new(
+    name: element.attributes["text"].to_s.strip,
+    slug: unique_slug(element.attributes["text"], used_slugs),
+    kind: kind,
+    intro: intro,
+    groups: groups,
+    apps: apps
+  )
+end
+
+def h(text)
+  CGI.escapeHTML(text.to_s).gsub("{%", "&#123;%").gsub("{{", "&#123;{")
+end
+
+def attr(text)
+  h(text).gsub('"', "&quot;")
+end
+
+def append_text(out, text)
+  src = text.to_s
+  pos = 0
+  src.scan(OutlineKbd::PATTERN) do
+    match = Regexp.last_match
+    out << h(src[pos...match.begin(0)])
+    out << OutlineKbd.render(match[1] || match[2])
+    pos = match.end(0)
+  end
+  out << h(src[pos..] || "")
+end
+
+def inline_md(text)
+  src = text.to_s
+  pattern = /`([^`]+)`|\*\*([^*]+)\*\*|(?<!\*)\*([^*\n]+)\*(?!\*)|\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/
+  out = +""
+  pos = 0
+  src.scan(pattern) do
+    match = Regexp.last_match
+    append_text(out, src[pos...match.begin(0)])
+    if match[1]
+      out << "<code>#{h(match[1])}</code>"
+    elsif match[2]
+      out << "<strong>#{inline_md(match[2])}</strong>"
+    elsif match[3]
+      out << "<em>#{inline_md(match[3])}</em>"
+    else
+      title = match[6].to_s
+      title_attr = title.empty? ? "" : %( title="#{attr(title)}")
+      out << %(<a href="#{attr(match[5])}"#{title_attr}>#{inline_md(match[4])}</a>)
+    end
+    pos = match.end(0)
+  end
+  append_text(out, src[pos..] || "")
+  out.gsub(/\n/, "<br>\n")
+end
+
+def prose_html(paragraphs)
+  paragraphs.map { |para| "<p>#{inline_md(para)}</p>" }.join("\n")
+end
+
+def ribbon(count)
+  return "" if count.nil?
+  n = count.to_i
+  title = n == 1 ? "Newcomer! Featured for the first time" : "This app has appeared in Brett's favorites #{n} times"
+  digits = [n.to_s.length, 3].min
+  newcomer = n == 1 ? " topapp--newcomer" : ""
+  %(<span class="topapp topapp--digits-#{digits}#{newcomer}" title="#{attr(title)}" aria-label="#{attr(title)}"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path fill="currentColor" d="#{RIBBON}"></path></svg><span class="topapp__count" aria-hidden="true">#{n}</span></span>)
+end
+
+def setapp_badge(app)
+  return "" if app.setapp_url.nil?
+  label = app.setapp_label || "#{app.name} on Setapp"
+  %(<a class="setapplink" href="#{attr(app.setapp_url)}" title="#{attr(label)}">#{h(label)}</a>)
+end
+
+def app_count(category)
+  category.apps.length + category.groups.sum { |group| group.apps.length + app_count_groups(group) }
+end
+
+def app_count_groups(group)
+  group.groups.to_a.sum { |child| child.apps.length + app_count_groups(child) }
+end
+
+def flatten_apps(category)
+  apps = category.apps.dup
+  category.groups.each { |group| apps.concat(flatten_group(group)) }
+  apps
+end
+
+def flatten_group(group)
+  apps = group.apps.dup
+  group.groups.to_a.each { |child| apps.concat(flatten_group(child)) }
+  apps
+end
+
+def render_group(group, category, depth = 3)
+  apps = group.apps.map { |app| render_app_row(category, app) }.join("\n")
+  nested = group.groups.to_a.map { |child| render_group(child, category, depth + 1) }.join("\n")
+  heading = %(<h#{depth} class="fav-outline__group">#{h(group.name)}</h#{depth}>)
+  intro = group.intro.empty? ? "" : %(<div class="fav-outline__group-intro">#{prose_html(group.intro)}</div>)
+  %(<section class="fav-outline__group-block">#{heading}#{intro}#{apps}#{nested}</section>)
+end
+
+def render_app_row(category, app)
+  %(<div class="fav-app-row">
+<button type="button" class="fav-app" data-cat="#{attr(category.slug)}" data-app="#{attr(app.slug)}">#{ribbon(app.topapp)}<span class="fav-app__name">#{h(app.name)}</span></button>
+#{setapp_badge(app)}
+</div>)
+end
+
+def render_app_detail(category, app)
+  link = if app.url
+    title = app.title.to_s
+    title_attr = title.empty? ? "" : %( title="#{attr(title)}")
+    %(<a href="#{attr(app.url)}"#{title_attr}>#{h(app.name)}</a>)
+  else
+    h(app.name)
+  end
+  price = app.price ? %(<p class="review-price">#{inline_md(app.price)}</p>) : ""
+  promo = app.promo ? %(<p class="review-promo">#{inline_md(app.promo)}</p>) : ""
+  setapp = if app.setapp_url
+    label = app.setapp_label || "On Setapp"
+    %(<p class="fav-outline__setapp"><a href="#{attr(app.setapp_url)}">#{h(label)}</a></p>)
+  else
+    ""
+  end
+  %(<article class="fav-outline__detail" data-detail="#{attr(category.slug)}/#{attr(app.slug)}" hidden>
+<button type="button" class="fav-back" data-back="apps">Apps</button>
+<h2>#{ribbon(app.topapp)}#{link}</h2>
+#{setapp}
+#{price}
+#{promo}
+<div class="fav-prose">#{prose_html(app.paragraphs)}</div>
+</article>)
+end
+
+def render_category_detail(category)
+  %(<article class="fav-outline__detail" data-detail="#{attr(category.slug)}"#{category.kind == "overview" ? "" : " hidden"}>
+<button type="button" class="fav-back" data-back="categories">Categories</button>
+<h2>#{h(category.name)}</h2>
+<div class="fav-prose">#{prose_html(category.intro)}</div>
+</article>)
+end
+
+def render_apps_panel(category)
+  rows = category.apps.map { |app| render_app_row(category, app) }.join("\n")
+  groups = category.groups.map { |group| render_group(group, category) }.join("\n")
+  blurb = category.intro.empty? ? "" : %(<div class="fav-outline__blurb">#{prose_html(category.intro)}</div>)
+  %(<div class="fav-outline__apps-panel" data-apps="#{attr(category.slug)}" hidden>
+#{blurb}
+#{rows}
+#{groups}
+</div>)
+end
+
+def render(doc)
+  body = doc.elements["opml/body"]
+  die "OPML has no body" unless body
+  root = body.elements["outline"]
+  die "OPML has no root outline" unless root
+  title = doc.elements["opml/head/title"]&.text.to_s.strip
+  title = root.attributes["text"].to_s.strip if title.empty?
+  used_slugs = ["overview"]
+  used_apps = []
+  overview = Category.new(
+    name: title.empty? ? "Overview" : title,
+    slug: "overview",
+    kind: "overview",
+    intro: prose_note(note_of(root)),
+    groups: [],
+    apps: []
+  )
+  categories = [overview]
+  root.elements.each("outline") do |child|
+    next if special?(child)
+    next unless heading?(child)
+    categories << category_from(child, used_slugs, used_apps)
+  end
+
+  cat_buttons = categories.map do |category|
+    current = category.kind == "overview" ? " is-current" : ""
+    pressed = category.kind == "overview" ? "true" : "false"
+    count = category.kind == "apps" ? %(<span class="fav-cat__count">#{app_count(category)}</span>) : ""
+    %(<button type="button" class="fav-cat#{current}" data-cat="#{attr(category.slug)}" data-kind="#{attr(category.kind)}" aria-pressed="#{pressed}"><span class="fav-cat__name">#{h(category.name)}</span>#{count}</button>)
+  end.join("\n")
+
+  panels = categories.select { |category| category.kind == "apps" }.map { |category| render_apps_panel(category) }.join("\n")
+  details = categories.map { |category| render_category_detail(category) }.join("\n")
+  details << "\n"
+  details << categories.select { |category| category.kind == "apps" }.flat_map { |category|
+    flatten_apps(category).map { |app| render_app_detail(category, app) }
+  }.join("\n")
+
+  <<~HTML
+    <div class="fav-outline is-overview" data-fav-outline data-pane="detail">
+    <div class="fav-outline__track">
+    <nav class="fav-outline__col fav-outline__categories" aria-label="Categories">
+    <div class="fav-outline__label">Categories</div>
+    <div class="fav-outline__scroll">
+    #{cat_buttons}
+    </div>
+    </nav>
+    <div class="fav-outline__col fav-outline__apps">
+    <div class="fav-outline__label"><button type="button" class="fav-back" data-back="categories">Categories</button><span>Apps</span></div>
+    <div class="fav-outline__scroll">
+    #{panels}
+    </div>
+    </div>
+    <div class="fav-outline__col fav-outline__reading">
+    <div class="fav-outline__scroll">
+    #{details}
+    </div>
+    </div>
+    </div>
+    </div>
+    <script>
+    (function () {
+      var root = document.querySelector("[data-fav-outline]");
+      if (!root || root.getAttribute("data-ready") === "true") return;
+      root.setAttribute("data-ready", "true");
+      function pane(kind, app) {
+        if (kind === "section" || kind === "overview") return "detail";
+        return app ? "detail" : "apps";
+      }
+
+      function show(cat, app, mode, stay) {
+        var button = root.querySelector('[data-cat="' + CSS.escape(cat) + '"]');
+        if (!button) return;
+        var kind = button.getAttribute("data-kind");
+        if (app && !root.querySelector('[data-detail="' + CSS.escape(cat + "/" + app) + '"]')) app = null;
+        root.classList.toggle("is-overview", kind === "overview");
+        root.classList.toggle("is-section", kind === "section");
+        root.setAttribute("data-pane", stay || pane(kind, app));
+        root.querySelectorAll(".fav-cat").forEach(function (item) {
+          var on = item.getAttribute("data-cat") === cat;
+          item.classList.toggle("is-current", on);
+          item.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+        root.querySelectorAll("[data-apps]").forEach(function (panel) {
+          panel.hidden = panel.getAttribute("data-apps") !== cat;
+        });
+        root.querySelectorAll(".fav-app").forEach(function (item) {
+          var on = item.getAttribute("data-cat") === cat && item.getAttribute("data-app") === app;
+          item.classList.toggle("is-current", on);
+          item.setAttribute("aria-pressed", on ? "true" : "false");
+        });
+        var detailKey = app ? cat + "/" + app : cat;
+        root.querySelectorAll("[data-detail]").forEach(function (panel) {
+          panel.hidden = panel.getAttribute("data-detail") !== detailKey;
+        });
+        var hash = "#" + cat + (app ? "/" + encodeURIComponent(app) : "");
+        if (location.hash !== hash) {
+          if (mode === "push") history.pushState(null, "", hash);
+          else history.replaceState(null, "", hash);
+        }
+        root.scrollLeft = 0;
+        var reading = root.querySelector(".fav-outline__reading .fav-outline__scroll");
+        if (reading && app) reading.scrollTop = 0;
+        var current = root.querySelector(".fav-app.is-current") || button;
+        var scroller = current && current.closest(".fav-outline__scroll");
+        if (scroller) {
+          var itemBox = current.getBoundingClientRect();
+          var box = scroller.getBoundingClientRect();
+          var top = itemBox.top - box.top;
+          var bottom = top + itemBox.height;
+          if (top < 0) scroller.scrollTop += top;
+          else if (bottom > scroller.clientHeight) scroller.scrollTop += bottom - scroller.clientHeight;
+        }
+        syncTab();
+      }
+
+      function currentCat() {
+        return root.querySelector(".fav-cat.is-current");
+      }
+
+      function currentApp() {
+        return root.querySelector(".fav-app.is-current");
+      }
+
+      function listMode() {
+        var open = root.getAttribute("data-pane");
+        if (open === "apps") return "apps";
+        if (open === "detail" && !root.classList.contains("is-overview") && !root.classList.contains("is-section") && currentApp()) return "apps";
+        return "categories";
+      }
+
+      function categoryButtons() {
+        return Array.prototype.slice.call(root.querySelectorAll(".fav-cat"));
+      }
+
+      function appButtons(cat) {
+        var panel = root.querySelector('[data-apps="' + CSS.escape(cat) + '"]');
+        return panel ? Array.prototype.slice.call(panel.querySelectorAll(".fav-app")) : [];
+      }
+
+      function move(items, current, delta) {
+        if (!items.length) return null;
+        var index = items.indexOf(current);
+        if (index < 0) return delta > 0 ? items[0] : items[items.length - 1];
+        var next = index + delta;
+        if (next < 0) next = items.length - 1;
+        else if (next >= items.length) next = 0;
+        return items[next];
+      }
+
+      function syncTab(preferred) {
+        var item = preferred;
+        if (!item) item = listMode() === "apps" ? currentApp() : currentCat();
+        if (!item) item = currentCat();
+        root.querySelectorAll(".fav-cat, .fav-app").forEach(function (el) {
+          el.tabIndex = el === item ? 0 : -1;
+        });
+        return item;
+      }
+
+      function focusItem(item) {
+        var target = syncTab(item);
+        if (!target) return;
+        target.focus({ preventScroll: true });
+        root.scrollLeft = 0;
+      }
+
+      function narrowLayout() {
+        return root.clientWidth <= 560;
+      }
+
+      function fromHash(mode) {
+        var raw = decodeURIComponent(location.hash.replace(/^#/, ""));
+        if (!raw) {
+          show("overview", null, mode);
+          return;
+        }
+        var parts = raw.split("/");
+        show(parts[0], parts[1] || null, mode);
+      }
+
+      root.addEventListener("click", function (event) {
+        var back = event.target.closest("[data-back]");
+        if (back) {
+          var current = root.querySelector(".fav-cat.is-current");
+          var cat = current ? current.getAttribute("data-cat") : "overview";
+          if (back.getAttribute("data-back") === "apps") show(cat, null, "push");
+          else {
+            root.setAttribute("data-pane", "categories");
+            root.scrollLeft = 0;
+            syncTab();
+          }
+          return;
+        }
+        var appButton = event.target.closest(".fav-app");
+        if (appButton) {
+          show(appButton.getAttribute("data-cat"), appButton.getAttribute("data-app"), "push");
+          return;
+        }
+        var catButton = event.target.closest(".fav-cat");
+        if (catButton) show(catButton.getAttribute("data-cat"), null, "push");
+      });
+
+      document.addEventListener("keydown", function (event) {
+        if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+        var key = event.key;
+        if (key !== "ArrowUp" && key !== "ArrowDown" && key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Enter") return;
+        var target = event.target;
+        if (target && target.closest && target.closest("input, textarea, select, [contenteditable='true']")) return;
+        event.preventDefault();
+
+        if (key === "ArrowUp" || key === "ArrowDown") {
+          var delta = key === "ArrowDown" ? 1 : -1;
+          if (listMode() === "apps") {
+            var catBtn = currentCat();
+            var nextApp = move(appButtons(catBtn.getAttribute("data-cat")), currentApp(), delta);
+            if (nextApp) {
+              show(nextApp.getAttribute("data-cat"), nextApp.getAttribute("data-app"), "replace");
+              focusItem(nextApp);
+            }
+            return;
+          }
+          var nextCat = move(categoryButtons(), currentCat(), delta);
+          if (nextCat) {
+            show(nextCat.getAttribute("data-cat"), null, "replace", "categories");
+            focusItem(nextCat);
+          }
+          return;
+        }
+
+        if (key === "ArrowLeft") {
+          var catButton = currentCat();
+          if (listMode() === "apps" && root.getAttribute("data-pane") === "detail" && narrowLayout()) {
+            root.setAttribute("data-pane", "apps");
+            root.scrollLeft = 0;
+            focusItem(currentApp());
+            return;
+          }
+          if (listMode() === "apps" || root.getAttribute("data-pane") === "detail") {
+            root.setAttribute("data-pane", "categories");
+            root.scrollLeft = 0;
+            focusItem(catButton);
+          }
+          return;
+        }
+
+        var selected = currentCat();
+        if (!selected) return;
+        if (listMode() === "categories") {
+          if (selected.getAttribute("data-kind") !== "apps") {
+            show(selected.getAttribute("data-cat"), null, "push");
+            focusItem(selected);
+            return;
+          }
+          var first = appButtons(selected.getAttribute("data-cat"))[0];
+          if (first) {
+            show(first.getAttribute("data-cat"), first.getAttribute("data-app"), "push");
+            focusItem(first);
+          }
+          return;
+        }
+        var openApp = currentApp() || appButtons(selected.getAttribute("data-cat"))[0];
+        if (openApp) {
+          show(openApp.getAttribute("data-cat"), openApp.getAttribute("data-app"), "push");
+          focusItem(openApp);
+        }
+      }, true);
+
+      window.addEventListener("popstate", function () { fromHash("replace"); });
+      window.addEventListener("hashchange", function () { fromHash("replace"); });
+      function focusInitial() {
+        focusItem(currentApp() || currentCat() || root.querySelector(".fav-cat"));
+      }
+
+      if (location.hash) fromHash("replace");
+      focusInitial();
+      window.addEventListener("load", focusInitial);
+    })();
+    </script>
+  HTML
+end
+
+opml_path = ARGV[0] && !ARGV[0].empty? ? ARGV[0] : DEFAULT_OPML
+out_path = ARGV[1] && !ARGV[1].empty? ? ARGV[1] : DEFAULT_OUT
+die "No such file: #{opml_path}" unless File.file?(opml_path)
+html = render(read_opml(opml_path))
+if out_path == "-"
+  $stdout.write(html)
+else
+  File.write(out_path, html)
+  warn "Wrote #{out_path}"
+end

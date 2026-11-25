@@ -44,7 +44,7 @@ exec "$ruby_bin" -x "$0" "$@"
 #   Section (type="heading")
 #     note: the intro under the heading
 #     App name
-#       _url, _topapp, _setapp, _price
+#       _url, _topapp, _setapp, _price, _promo
 #       note: @title Link title     (only when the app link has a title)
 #       child text: one definition-list paragraph, type="body"
 #   A heading with no apps keeps @section in its note and its prose as
@@ -52,7 +52,8 @@ exec "$ruby_bin" -x "$0" "$@"
 #
 # A node is an app when it has _url, _setapp, _price, or _topapp. Its child
 # nodes are the definition paragraphs. _price is the last of those paragraphs
-# when that paragraph is the pricing line. The link title stays in the note
+# when that paragraph is the pricing line. _promo is an optional offer line
+# after price; empty _promo is omitted. The link title stays in the note
 # as @title because the document attributes do not include a field for it.
 #
 # The YAML front matter is stored raw in a >>METADATA<< node. Its title:
@@ -349,6 +350,7 @@ end
 def markdown_to_tree(markdown, title:)
   yaml, body = split_front_matter(markdown.sub(/\A\uFEFF/, ""))
   body, footer = extract_footer(body)
+  body = strip_summary(body)
   root = Root.new(
     title: title,
     paragraphs: [],
@@ -419,18 +421,48 @@ end
 PRICE_LEAD = /\A(?:free\b|price\b|pricing\b|pro is\b|pro version\b|available on setapp\b|on setapp\b|only\s+\$|\$\d)/i
 PRICE_SIGNAL = /(?:\$\d|\/(?:mo\b|month\b|year\b)|one[- ]time\b|on amazon\b|on setapp\b)/i
 
+REVIEW_PRICE_SPAN = %r{\A<span class="review-price"(?: markdown="span")?>(.*)</span>\z}m
+REVIEW_PROMO_SPAN = %r{\A<span class="review-promo"(?: markdown="span")?>(.*)</span>\z}m
+
+def unwrap_review_price(text)
+  text.to_s.strip.sub(REVIEW_PRICE_SPAN, '\1').strip
+end
+
+def review_price_markup(price)
+  %(<span class="review-price" markdown="span">#{price}</span>)
+end
+
+def unwrap_review_promo(text)
+  text.to_s.strip.sub(REVIEW_PROMO_SPAN, '\1').strip
+end
+
+def review_promo_markup(promo)
+  %(<span class="review-promo" markdown="span">#{promo}</span>)
+end
+
 def price_paragraph?(text)
-  line = text.to_s.strip
+  line = unwrap_review_price(text)
   return false if line.empty? || definition_paragraph?(line)
   return true if line.match?(PRICE_LEAD) && line.length <= 400
   line.length <= 180 && line.match?(PRICE_SIGNAL)
+end
+
+def promo_paragraph?(text)
+  text.to_s.strip.match?(REVIEW_PROMO_SPAN)
 end
 
 def split_price(paragraphs)
   return [[], nil] if paragraphs.nil? || paragraphs.empty?
   return [paragraphs, nil] unless price_paragraph?(paragraphs.last)
 
-  [paragraphs[0...-1], paragraphs.last]
+  [paragraphs[0...-1], unwrap_review_price(paragraphs.last)]
+end
+
+def split_promo(paragraphs)
+  return [[], nil] if paragraphs.nil? || paragraphs.empty?
+  return [paragraphs, nil] unless promo_paragraph?(paragraphs.last)
+
+  [paragraphs[0...-1], unwrap_review_promo(paragraphs.last)]
 end
 
 def setapp_value(app)
@@ -484,7 +516,8 @@ def emit_node(node, indent)
       outline_xml(node.name, fields, kids, indent)
     end
   when App
-    body, price = split_price(node.paragraphs)
+    body, promo = split_promo(node.paragraphs)
+    body, price = split_price(body)
     kids = body.map { |paragraph| emit_paragraph(paragraph, "#{indent}  ") }
     fields = []
     fields << ["_topapp", node.topapp] if node.topapp && !node.topapp.to_s.empty?
@@ -492,6 +525,7 @@ def emit_node(node, indent)
     setapp = setapp_value(node)
     fields << ["_setapp", setapp] if setapp
     fields << ["_price", price] if price && !price.strip.empty?
+    fields << ["_promo", promo] if promo && !promo.strip.empty?
     fields << ["_note", "@title #{node.title}"] if node.title && !node.title.empty?
     outline_xml(node.name.to_s, fields, kids, indent)
   else
@@ -526,6 +560,7 @@ def tree_to_opml(root)
     attribute_def(built_in: "false", divider: "false", key: "_url", label: "URL", type: "string"),
     attribute_def(built_in: "false", divider: "false", key: "_setapp", label: "Setapp URL", type: "string"),
     attribute_def(built_in: "false", divider: "false", key: "_price", label: "Price", type: "string"),
+    attribute_def(built_in: "false", divider: "false", key: "_promo", label: "Promo", type: "string"),
     attribute_def(built_in: "false", divider: "true", key: divider_id, label: "Divider", type: "string"),
     attribute_def(built_in: "true", divider: "false", key: "_note", label: "Note", type: "string")
   ].join("\n")
@@ -662,6 +697,8 @@ def app_from_element(element, tags, note_paragraphs)
   element.elements.to_a("outline").each { |child| paragraphs.concat(paragraph_chunks(child)) }
   price = element.attributes["_price"].to_s.strip
   paragraphs << price if !price.empty? && paragraphs.last.to_s.strip != price
+  promo = element.attributes["_promo"].to_s.strip
+  paragraphs << review_promo_markup(promo) if !promo.empty?
 
   App.new(
     name: name,
@@ -821,12 +858,16 @@ def definition_paragraph?(paragraph)
 end
 
 def emit_app(app)
-  prose, definitions = app.paragraphs.partition { |paragraph| !definition_paragraph?(paragraph) }
+  body, promo = split_promo(app.paragraphs)
+  body, price = split_price(body)
+  prose, definitions = body.partition { |paragraph| !definition_paragraph?(paragraph) }
   lines = [emit_term(app)]
-  if prose.empty?
+  if prose.empty? && (price.nil? || price.strip.empty?) && (promo.nil? || promo.strip.empty?)
     lines << ": " if definitions.empty?
   else
     prose.each { |paragraph| lines << emit_def_item(paragraph) }
+    lines << emit_def_item(review_price_markup(price)) if price && !price.strip.empty?
+    lines << emit_def_item(review_promo_markup(promo)) if promo && !promo.strip.empty?
   end
   blocks = [lines.join("\n")]
   definitions.each { |paragraph| blocks << paragraph.strip }
@@ -875,8 +916,84 @@ def tree_to_markdown(root)
     output << notes
     output << "\n" unless notes.end_with?("\n")
   end
+  summary = emit_summary(root)
+  unless summary.empty?
+    output << "\n" unless output.empty? || output.end_with?("\n\n")
+    output << "* * *\n\n"
+    output << summary
+    output << "\n" unless summary.end_with?("\n")
+  end
   output << "\n" if output.empty?
   output
+end
+
+SUMMARY_RULE = "* * *"
+
+def strip_summary(body)
+  lines = body.split("\n", -1)
+  cut = nil
+  lines.each_with_index do |line, index|
+    next unless line.strip == SUMMARY_RULE
+
+    rest = lines[(index + 1)..].join("\n")
+    cut = index if rest.match?(/<table\b[^>]*\bclass="favorites-index"/)
+  end
+  return body unless cut
+
+  lines[0...cut].join("\n").sub(/[ \t\n]+\z/, "")
+end
+
+def html_text(value)
+  value.to_s.gsub("&", "&amp;").gsub("<", "&lt;").gsub(">", "&gt;")
+end
+
+def summary_price(app)
+  body, _promo = split_promo(app.paragraphs)
+  _body, price = split_price(body)
+  text = price.to_s.gsub(/\s+/, " ").strip
+  text.empty? ? "—" : html_text(text)
+end
+
+def summary_groups(nodes)
+  groups = []
+  nodes.each do |node|
+    next unless node.is_a?(Section)
+
+    apps = node.children.select { |child| child.is_a?(App) }
+    groups << [node.name, apps] unless apps.empty?
+    groups.concat(summary_groups(node.children))
+  end
+  groups
+end
+
+def emit_summary(root)
+  groups = summary_groups(root.children)
+  return "" if groups.empty?
+
+  rows = []
+  groups.each do |name, apps|
+    rows << %(<tr class="favorites-index__category"><th colspan="3">#{html_text(name)}</th></tr>)
+    apps.each do |app|
+      checked = app.setapp_url.to_s.empty? ? "" : " checked"
+      rows << "<tr>"
+      rows << %(<td markdown="span">#{format_link(html_text(app.name), app.url, app.title)}</td>)
+      rows << %(<td markdown="span">#{summary_price(app)}</td>)
+      rows << %(<td style="text-align:center"><input type="checkbox" disabled#{checked} aria-label="On Setapp"></td>)
+      rows << "</tr>"
+    end
+  end
+
+  <<~HTML.chomp
+    <table class="favorites-index" style="width:100%;table-layout:fixed">
+    <colgroup><col style="width:34%"><col><col style="width:6.5em"></colgroup>
+    <thead>
+    <tr><th>App</th><th>Price</th><th style="text-align:center">On Setapp</th></tr>
+    </thead>
+    <tbody>
+    #{rows.join("\n")}
+    </tbody>
+    </table>
+  HTML
 end
 
 def read_input(path)
