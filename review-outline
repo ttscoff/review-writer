@@ -451,8 +451,10 @@ def render(doc)
   cat_buttons = categories.map do |category|
     current = category.kind == "overview" ? " is-current" : ""
     pressed = category.kind == "overview" ? "true" : "false"
-    count = category.kind == "apps" ? %(<span class="fav-cat__count">#{app_count(category)}</span>) : ""
-    %(<button type="button" class="fav-cat#{current}" data-cat="#{attr(category.slug)}" data-kind="#{attr(category.kind)}" aria-pressed="#{pressed}"><span class="fav-cat__name">#{h(category.name)}</span>#{count}</button>)
+    total = category.kind == "apps" ? app_count(category) : 0
+    new_count = category.kind == "apps" ? flatten_apps(category).count { |app| app.topapp.to_s == "1" } : 0
+    count = category.kind == "apps" ? %(<span class="fav-cat__count">#{total}</span>) : ""
+    %(<button type="button" class="fav-cat#{current}" data-cat="#{attr(category.slug)}" data-kind="#{attr(category.kind)}" data-new-count="#{new_count}" data-total="#{total}" aria-pressed="#{pressed}"><span class="fav-cat__name">#{h(category.name)}</span>#{count}</button>)
   end.join("\n")
 
   panels = categories.select { |category| category.kind == "apps" }.map { |category| render_apps_panel(category) }.join("\n")
@@ -466,7 +468,7 @@ def render(doc)
     <div class="fav-outline is-overview" data-fav-outline data-pane="detail">
     <div class="fav-outline__track">
     <nav class="fav-outline__col fav-outline__categories" aria-label="Categories">
-    <div class="fav-outline__label">Categories</div>
+    <div class="fav-outline__label"><span>Categories</span><button type="button" class="fav-new-toggle" aria-pressed="false">New only</button></div>
     <div class="fav-outline__scroll">
     #{cat_buttons}
     </div>
@@ -489,6 +491,42 @@ def render(doc)
       var root = document.querySelector("[data-fav-outline]");
       if (!root || root.getAttribute("data-ready") === "true") return;
       root.setAttribute("data-ready", "true");
+      var newToggle = root.querySelector(".fav-new-toggle");
+      function isNewOnly() {
+        return root.classList.contains("is-new-only");
+      }
+      function isFilteredApp(el) {
+        var row = el.closest(".fav-app-row");
+        return isNewOnly() && !(row && row.querySelector(".topapp--newcomer"));
+      }
+      function isFilteredCategory(el) {
+        return isNewOnly() && el.getAttribute("data-kind") === "apps" && el.getAttribute("data-new-count") === "0";
+      }
+      function refreshCounts() {
+        root.querySelectorAll(".fav-cat").forEach(function (button) {
+          var span = button.querySelector(".fav-cat__count");
+          if (span) span.textContent = isNewOnly() ? button.getAttribute("data-new-count") : button.getAttribute("data-total");
+        });
+      }
+      function setNewOnly(on) {
+        root.classList.toggle("is-new-only", on);
+        if (newToggle) newToggle.setAttribute("aria-pressed", on ? "true" : "false");
+        refreshCounts();
+        var cur = root.querySelector(".fav-cat.is-current");
+        var curApp = root.querySelector(".fav-app.is-current");
+        if (on && ((cur && isFilteredCategory(cur)) || (curApp && isFilteredApp(curApp)))) {
+          show("overview", null, "replace");
+        }
+        var url = new URL(location.href);
+        if (on) url.searchParams.set("new", "1");
+        else url.searchParams.delete("new");
+        history.replaceState(history.state, "", url.toString());
+      }
+      if (newToggle) {
+        newToggle.addEventListener("click", function () { setNewOnly(!isNewOnly()); });
+      }
+      var startNew = new URLSearchParams(location.search).get("new") === "1";
+      if (startNew) root.classList.add("is-new-only");
       function pane(kind, app) {
         if (kind === "section" || kind === "overview") return "detail";
         return app ? "detail" : "apps";
@@ -556,12 +594,16 @@ def render(doc)
       }
 
       function categoryButtons() {
-        return Array.prototype.slice.call(root.querySelectorAll(".fav-cat"));
+        return Array.prototype.slice.call(root.querySelectorAll(".fav-cat")).filter(function (el) {
+          return !isFilteredCategory(el);
+        });
       }
 
       function appButtons(cat) {
         var panel = root.querySelector('[data-apps="' + CSS.escape(cat) + '"]');
-        return panel ? Array.prototype.slice.call(panel.querySelectorAll(".fav-app")) : [];
+        return panel ? Array.prototype.slice.call(panel.querySelectorAll(".fav-app")).filter(function (el) {
+          return !isFilteredApp(el);
+        }) : [];
       }
 
       function move(items, current, delta) {
@@ -699,6 +741,7 @@ def render(doc)
       }
 
       if (location.hash) fromHash("replace");
+      if (startNew) setNewOnly(true);
       focusInitial();
       window.addEventListener("load", focusInitial);
     })();

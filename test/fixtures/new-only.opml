@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>New Only Fixture</title></head>
+  <body>
+    <outline text="New Only Fixture">
+      <outline text="Writing" type="heading">
+        <outline text="Alpha" _url="https://a.example" _topapp="1" _price="$1"/>
+        <outline text="Beta" _url="https://b.example" _topapp="3" _price="$2"/>
+      </outline>
+      <outline text="Utilities" type="heading">
+        <outline text="Gamma" _url="https://c.example" _topapp="2" _price="$3"/>
+      </outline>
+    </outline>
+  </body>
+</opml>
