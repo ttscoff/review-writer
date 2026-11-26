@@ -39,9 +39,10 @@ exec "$ruby_bin" -x "$0" "$@"
 #
 #   {% include favorites-outline.html %}
 #
-# {% kbd %} tags in the review text are rendered here with the site's
-# plugins/kbd_tag.rb and the kbd: settings in _config.yml. Other Liquid
-# stays escaped, because this file is included as HTML.
+# Review prose is rendered with Kramdown (blockquotes, IALs, links, etc.).
+# {% kbd %} tags are expanded first via plugins/kbd_tag.rb and the kbd:
+# settings in _config.yml. Other Liquid stays as text, because this file
+# is included as HTML.
 #
 # Re-run this after editing the outline. Categories, apps, ribbons,
 # Setapp badges, prices, and review text all come from the OPML.
@@ -50,6 +51,7 @@ require "rexml/document"
 require "cgi"
 require "liquid"
 require "yaml"
+require "kramdown"
 
 SITE_ROOT = File.expand_path("~/Sites/dev/bt")
 require File.join(SITE_ROOT, "plugins/kbd_tag.rb")
@@ -208,7 +210,7 @@ def app_from(element, used)
     setapp_label: setapp_label,
     price: price,
     promo: promo,
-    paragraphs: child_paragraphs(element, price)
+    paragraphs: with_root_footnotes(child_paragraphs(element, price))
   )
 end
 
@@ -239,7 +241,7 @@ def category_from(element, used_slugs, used_apps)
     name: element.attributes["text"].to_s.strip,
     slug: unique_slug(element.attributes["text"], used_slugs),
     kind: kind,
-    intro: intro,
+    intro: with_root_footnotes(intro),
     groups: groups,
     apps: apps
   )
@@ -253,47 +255,74 @@ def attr(text)
   h(text).gsub('"', "&quot;")
 end
 
-def append_text(out, text)
-  src = text.to_s
-  pos = 0
-  src.scan(OutlineKbd::PATTERN) do
-    match = Regexp.last_match
-    out << h(src[pos...match.begin(0)])
-    out << OutlineKbd.render(match[1] || match[2])
-    pos = match.end(0)
+def expand_kbd(text)
+  text.to_s.gsub(OutlineKbd::PATTERN) do
+    OutlineKbd.render(Regexp.last_match(1) || Regexp.last_match(2))
   end
-  out << h(src[pos..] || "")
+end
+
+# Match the site's kramdown converter closely enough for review prose:
+# blockquotes, IALs, emphasis, links, and the rest of standard Markdown.
+KRAMDOWN_OPTIONS = {
+  auto_ids: false,
+  entity_output: :symbolic,
+  input: "kramdown",
+  hard_wrap: false
+}.freeze
+
+# Footnote definitions from the >>FOOTER<< node, keyed by label. Filled in
+# by render. A definition is copied into any block that references its label
+# but does not define it, so the note renders with that block.
+ROOT_FOOTNOTES = {}
+
+def footnote_definitions(note)
+  defs = {}
+  current = nil
+  note.to_s.gsub("\r\n", "\n").lines.each do |line|
+    if (match = line.match(/\A\[\^([^\]]+)\]:/))
+      current = match[1]
+      defs[current] = [line.rstrip]
+    elsif current
+      defs[current] << line.rstrip
+    end
+  end
+  defs.transform_values { |lines| lines.join("\n").strip }
+end
+
+def with_root_footnotes(paragraphs)
+  return paragraphs if ROOT_FOOTNOTES.empty?
+
+  text = paragraphs.join("\n\n")
+  defined = text.scan(/^\[\^([^\]]+)\]:/).flatten
+  used = text.scan(/\[\^([^\]]+)\](?!:)/).flatten.uniq
+  extra = (used - defined).filter_map { |label| ROOT_FOOTNOTES[label] }
+  paragraphs + extra
+end
+
+# Kramdown numbers footnotes from 1 in every block, so the same ids repeat
+# across apps on this one page. Prefix ids with the block's scope.
+def scope_footnotes(html, scope)
+  return html if scope.nil?
+
+  html.gsub(/(id="|href="#)(fnref|fn):([^"]+)"/) do
+    "#{Regexp.last_match(1)}#{Regexp.last_match(2)}:#{scope}-#{Regexp.last_match(3)}\""
+  end
+end
+
+def markdown_html(text, scope = nil)
+  scope_footnotes(Kramdown::Document.new(expand_kbd(text.to_s), KRAMDOWN_OPTIONS).to_html, scope)
 end
 
 def inline_md(text)
-  src = text.to_s
-  pattern = /`([^`]+)`|\*\*([^*]+)\*\*|(?<!\*)\*([^*\n]+)\*(?!\*)|\[([^\]]+)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/
-  out = +""
-  pos = 0
-  src.scan(pattern) do
-    match = Regexp.last_match
-    append_text(out, src[pos...match.begin(0)])
-    if match[1]
-      out << "<code>#{h(match[1])}</code>"
-    elsif match[2]
-      out << "<strong>#{inline_md(match[2])}</strong>"
-    elsif match[3]
-      out << "<em>#{inline_md(match[3])}</em>"
-    else
-      title = match[6].to_s
-      title_attr = title.empty? ? "" : %( title="#{attr(title)}")
-      out << %(<a href="#{attr(match[5])}"#{title_attr}>#{inline_md(match[4])}</a>)
-    end
-    pos = match.end(0)
-  end
-  append_text(out, src[pos..] || "")
-  out.gsub(/\n/, "<br>\n")
+  html = markdown_html(text.to_s.strip).strip
+  html.sub(%r{\A<p>(.*)</p>\z}m, '\1')
 end
 
-def prose_html(paragraphs)
-  paragraphs.map { |para| "<p>#{inline_md(para)}</p>" }.join("\n")
-end
+def prose_html(paragraphs, scope = nil)
+  return "" if paragraphs.nil? || paragraphs.empty?
 
+  markdown_html(paragraphs.join("\n\n"), scope).strip
+end
 def ribbon(count)
   return "" if count.nil?
   n = count.to_i
@@ -333,7 +362,7 @@ def render_group(group, category, depth = 3)
   apps = group.apps.map { |app| render_app_row(category, app) }.join("\n")
   nested = group.groups.to_a.map { |child| render_group(child, category, depth + 1) }.join("\n")
   heading = %(<h#{depth} class="fav-outline__group">#{h(group.name)}</h#{depth}>)
-  intro = group.intro.empty? ? "" : %(<div class="fav-outline__group-intro">#{prose_html(group.intro)}</div>)
+  intro = group.intro.empty? ? "" : %(<div class="fav-outline__group-intro">#{prose_html(group.intro, "cat-#{group.slug}")}</div>)
   %(<section class="fav-outline__group-block">#{heading}#{intro}#{apps}#{nested}</section>)
 end
 
@@ -366,7 +395,7 @@ def render_app_detail(category, app)
 #{setapp}
 #{price}
 #{promo}
-<div class="fav-prose">#{prose_html(app.paragraphs)}</div>
+<div class="fav-prose">#{prose_html(app.paragraphs, "app-#{app.slug}")}</div>
 </article>)
 end
 
@@ -374,14 +403,14 @@ def render_category_detail(category)
   %(<article class="fav-outline__detail" data-detail="#{attr(category.slug)}"#{category.kind == "overview" ? "" : " hidden"}>
 <button type="button" class="fav-back" data-back="categories">Categories</button>
 <h2>#{h(category.name)}</h2>
-<div class="fav-prose">#{prose_html(category.intro)}</div>
+<div class="fav-prose">#{prose_html(category.intro, "cat-#{category.slug}")}</div>
 </article>)
 end
 
 def render_apps_panel(category)
   rows = category.apps.map { |app| render_app_row(category, app) }.join("\n")
   groups = category.groups.map { |group| render_group(group, category) }.join("\n")
-  blurb = category.intro.empty? ? "" : %(<div class="fav-outline__blurb">#{prose_html(category.intro)}</div>)
+  blurb = category.intro.empty? ? "" : %(<div class="fav-outline__blurb">#{prose_html(category.intro, "cat-#{category.slug}")}</div>)
   %(<div class="fav-outline__apps-panel" data-apps="#{attr(category.slug)}" hidden>
 #{blurb}
 #{rows}
@@ -398,11 +427,17 @@ def render(doc)
   title = root.attributes["text"].to_s.strip if title.empty?
   used_slugs = ["overview"]
   used_apps = []
+  ROOT_FOOTNOTES.clear
+  doc.elements.each("//outline") do |node|
+    next unless node.attributes["text"].to_s.strip == ">>FOOTER<<"
+
+    ROOT_FOOTNOTES.merge!(footnote_definitions(note_of(node)))
+  end
   overview = Category.new(
     name: title.empty? ? "Overview" : title,
     slug: "overview",
     kind: "overview",
-    intro: prose_note(note_of(root)),
+    intro: with_root_footnotes(prose_note(note_of(root))),
     groups: [],
     apps: []
   )

@@ -68,6 +68,10 @@ exec "$ruby_bin" -x "$0" "$@"
 #
 # @toc on the document note becomes the kramdown TOC. An outline that still
 # uses the review-opml shape (Name (url) plus @ tags in the note) is read too.
+#
+# A summary table is appended after a "* * *" rule, with a short intro
+# paragraph before the table. That intro and the table are dropped on the
+# way back to OPML.
 
 require "rexml/document"
 require "securerandom"
@@ -919,7 +923,8 @@ def tree_to_markdown(root)
   summary = emit_summary(root)
   unless summary.empty?
     output << "\n" unless output.empty? || output.end_with?("\n\n")
-    output << "* * *\n\n"
+    output << "#{SUMMARY_RULE}\n\n"
+    output << "#{SUMMARY_INTRO}\n\n"
     output << summary
     output << "\n" unless summary.end_with?("\n")
   end
@@ -928,8 +933,10 @@ def tree_to_markdown(root)
 end
 
 SUMMARY_RULE = "* * *"
+SUMMARY_INTRO = "Thanks to this whole list being stored as structured data in Traverse, I can easily offer you a summary table. Below is everything that was mentioned in this post!"
 
 def strip_summary(body)
+  body = body.gsub(/^[ \t]*#{Regexp.escape(SUMMARY_INTRO)}[ \t]*\r?\n?/, "")
   lines = body.split("\n", -1)
   cut = nil
   lines.each_with_index do |line, index|
