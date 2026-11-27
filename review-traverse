@@ -400,14 +400,7 @@ def tag_lines(tags)
   lines << "@section" if tags[:section]
   lines << "@topapp #{tags[:topapp]}" if tags[:topapp]
   lines << "@title #{tags[:title]}" if tags[:title] && !tags[:title].empty?
-  if tags[:setapp_url]
-    setapp = "@setapp #{tags[:setapp_url]}"
-    if tags[:setapp_label] && !tags[:setapp_label].empty?
-      setapp = "#{setapp} | #{tags[:setapp_label]}"
-      setapp = "#{setapp} | #{tags[:setapp_title]}" if tags[:setapp_title] && !tags[:setapp_title].empty?
-    end
-    lines << setapp
-  end
+  lines << "@setapp #{tags[:setapp_url]}" if tags[:setapp_url]
   lines
 end
 
@@ -470,14 +463,8 @@ def split_promo(paragraphs)
 end
 
 def setapp_value(app)
-  return nil if app.setapp_url.nil? || app.setapp_url.empty?
-
-  label = app.setapp_label.to_s.strip
-  label = "#{app.name} on Setapp" if label.empty?
-  value = "#{app.setapp_url} | #{label}"
-  title = app.setapp_title.to_s.strip
-  value = "#{value} | #{title}" unless title.empty?
-  value
+  url = app.setapp_url.to_s.strip
+  url.empty? ? nil : url
 end
 
 def outline_xml(text, fields, children, indent)
@@ -562,7 +549,7 @@ def tree_to_opml(root)
     attribute_def(built_in: "true", divider: "false", key: "type", label: "Type", type: "lookup"),
     attribute_def(built_in: "false", divider: "false", key: "_topapp", label: "Seen Times", type: "string"),
     attribute_def(built_in: "false", divider: "false", key: "_url", label: "URL", type: "string"),
-    attribute_def(built_in: "false", divider: "false", key: "_setapp", label: "Setapp URL", type: "string"),
+    attribute_def(built_in: "false", divider: "false", key: "_setapp", label: "Setapp URL", type: "url"),
     attribute_def(built_in: "false", divider: "false", key: "_price", label: "Price", type: "string"),
     attribute_def(built_in: "false", divider: "false", key: "_promo", label: "Promo", type: "string"),
     attribute_def(built_in: "false", divider: "true", key: divider_id, label: "Divider", type: "string"),
@@ -602,14 +589,8 @@ def parse_tag_header(note)
       tags[:topapp] = Regexp.last_match(1)
     when /\A@title\s+(.*)\z/
       tags[:title] = Regexp.last_match(1).strip
-    when /\A@setapp\s+(\S+)\s*(?:\|\s*(.*))?\z/
-      tags[:setapp_url] = Regexp.last_match(1)
-      rest = Regexp.last_match(2)
-      if rest
-        label, setapp_title = rest.split(/\s*\|\s*/, 2)
-        tags[:setapp_label] = label&.strip
-        tags[:setapp_title] = setapp_title&.strip
-      end
+    when /\A@setapp\s+(\S+)/
+      tags[:setapp_url] = Regexp.last_match(1).split("|", 2).first.to_s.strip
     end
     index += 1
   end
@@ -626,17 +607,10 @@ def parse_setapp_value(value)
   raw = value.to_s.strip
   return {} if raw.empty?
 
-  url, rest = raw.split(/\s*\|\s*/, 2)
-  label = nil
-  title = nil
-  if rest
-    label, title = rest.split(/\s*\|\s*/, 2)
-    label = label.to_s.strip
-    label = nil if label.empty?
-    title = title.to_s.strip
-    title = nil if title.nil? || title.empty?
-  end
-  { setapp_url: url, setapp_label: label, setapp_title: title }
+  url = raw.split("|", 2).first.to_s.strip
+  return {} if url.empty?
+
+  { setapp_url: url }
 end
 
 def app_element?(element, tags)
@@ -845,9 +819,7 @@ def emit_term(app)
   parts = [format_link(app.name, app.url, app.title)]
   parts << "{% topapp #{app.topapp} %}" if app.topapp
   if app.setapp_url
-    label = app.setapp_label
-    label = "#{app.name} on Setapp" if label.nil? || label.empty?
-    parts << "#{format_link(label, app.setapp_url, app.setapp_title)}{:.setapplink}"
+    parts << "#{format_link("#{app.name} on Setapp", app.setapp_url, nil)}{:.setapplink}"
   end
   parts.join(" ")
 end
