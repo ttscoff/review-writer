@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>Screenshot Fixture</title></head>
+  <body>
+    <outline text="Screenshot Fixture">
+      <outline text="Tools" type="heading">
+        <outline text="Alpha" _url="https://a.example" _topapp="1" _price="$1" _screenshot="{% img aligncenter /uploads/2026/11/alpha-800.jpg 800 461 &quot;Alpha window&quot; %}">
+          <outline text="Alpha prose paragraph." />
+        </outline>
+        <outline text="Beta" _url="https://b.example" _topapp="2" _price="$2">
+          <outline text="Beta prose paragraph." _screenshot="{% img aligncenter /uploads/2026/11/beta-800.jpg 800 571 &quot;Beta view&quot; &quot;Beta alt text&quot; %}" />
+        </outline>
+        <outline text="Gamma" _url="https://c.example" _topapp="3" _price="$3">
+          <outline text="Gamma prose paragraph." />
+        </outline>
+      </outline>
+    </outline>
+  </body>
+</opml>

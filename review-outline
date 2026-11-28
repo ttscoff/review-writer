@@ -44,6 +44,9 @@ exec "$ruby_bin" -x "$0" "$@"
 # settings in _config.yml. Other Liquid stays as text, because this file
 # is included as HTML.
 #
+# An app's _screenshot ({% img %} tag) becomes a plain figure at the top of its
+# review, limited to the column width by the stylesheet.
+#
 # Re-run this after editing the outline. Categories, apps, ribbons,
 # Setapp badges, prices, and review text all come from the OPML.
 
@@ -91,7 +94,7 @@ RIBBON = "M18.8 8A6.8 6.8 0 1 0 8 13.487v10.262l4-3.755 4 3.755V13.487A6.788 6.7
 
 Category = Struct.new(:name, :slug, :kind, :intro, :groups, :apps, keyword_init: true)
 Group = Struct.new(:name, :intro, :apps, keyword_init: true)
-App = Struct.new(:name, :slug, :url, :title, :topapp, :setapp_url, :setapp_label, :price, :promo, :paragraphs, keyword_init: true)
+App = Struct.new(:name, :slug, :url, :title, :topapp, :setapp_url, :setapp_label, :price, :promo, :screenshot, :paragraphs, keyword_init: true)
 
 def die(message)
   warn message
@@ -135,8 +138,17 @@ def app?(element)
   present?(element, "_url") || present?(element, "_setapp") || present?(element, "_price") || present?(element, "_topapp")
 end
 
+# A paragraph with {:.post-only} (or {:.post_only}) is for the long form post only. The outline
+# drops it, so the marker and its text never reach the outline page.
+POST_ONLY_IAL = /\{:[^}]*\.post[-_]only(?![\w-])[^}]*\}/
+
+def post_only?(text)
+  text.to_s.match?(POST_ONLY_IAL)
+end
+
 def paragraphs_of(text)
-  text.to_s.gsub("\r\n", "\n").gsub(/[ \t]*\n[ \t]*/, "\n").split(/\n{2,}/).map(&:strip).reject(&:empty?)
+  text.to_s.gsub("\r\n", "\n").gsub(/[ \t]*\n[ \t]*/, "\n").split(/\n{2,}/)
+    .map(&:strip).reject(&:empty?).reject { |paragraph| post_only?(paragraph) }
 end
 
 def prose_note(note)
@@ -182,11 +194,24 @@ def child_paragraphs(element, price)
     text = child.attributes["text"].to_s.strip
     note = prose_note(note_of(child))
     [text, *note].each do |para|
-      next if para.nil? || para.empty? || para == price
+      next if para.nil? || para.empty? || para == price || post_only?(para)
       paras << para
     end
   end
   paras
+end
+
+# The app's own _screenshot, or the first one set on a paragraph under it.
+def screenshot_of(element)
+  own = element.attributes["_screenshot"].to_s.strip
+  return own unless own.empty?
+
+  element.elements.each("outline") do |child|
+    next if special?(child) || heading?(child) || app?(child)
+    found = screenshot_of(child)
+    return found if found
+  end
+  nil
 end
 
 def app_from(element, used)
@@ -210,6 +235,7 @@ def app_from(element, used)
     setapp_label: setapp_label,
     price: price,
     promo: promo,
+    screenshot: screenshot_of(element),
     paragraphs: with_root_footnotes(child_paragraphs(element, price))
   )
 end
@@ -226,7 +252,7 @@ def category_from(element, used_slugs, used_apps)
       apps << app_from(child, used_apps)
     else
       text = child.attributes["text"].to_s.strip
-      intro << text unless text.empty? || text == "@section"
+      intro << text unless text.empty? || text == "@section" || post_only?(text)
       intro.concat(prose_note(note_of(child)))
     end
   end
@@ -318,6 +344,41 @@ def inline_md(text)
   html.sub(%r{\A<p>(.*)</p>\z}m, '\1')
 end
 
+# The site's img tag, {% img [classes] /path [width [height]] "title" ["alt"] %},
+# is Liquid and this include is plain HTML, so read the same syntax here (see
+# plugins/image_tag.rb) and write a plain figure. Alignment classes are dropped;
+# the stylesheet keeps the image inside the column.
+IMG_MARKUP = %r{\A\s*((?:\S+ )*)((?:https?://|/|\S+/)\S+)(?:\s+(\d+))?(?:\s+(\d+))?\s+(.*)?}i
+IMG_TITLE_ALT = /(?:"|')(?<title>[^"']+)?(?:"|')\s+(?:"|')(?<alt>[^"']+)?(?:"|')/
+
+def parse_img_tag(tag)
+  markup = tag.to_s.strip[/\A\{%\s*imgd?\s+(.*?)\s*%\}\z/m, 1]
+  return nil unless markup && (match = IMG_MARKUP.match(markup))
+
+  src = match[2].sub(%r{\Ahttps?://(?:cdn3\.)?brettterpstra\.com(?=/)}, "")
+  raw = match[5].to_s.strip
+  title = alt = nil
+  if (pair = IMG_TITLE_ALT.match(raw))
+    title = pair[:title]
+    alt = pair[:alt]
+  elsif !raw.empty? && raw !~ /\A[\s"]*\z/
+    title = raw.gsub(/(\A["\s]*|["\s]*\z)/, "")
+  end
+  alt ||= title
+  { src: src, width: match[3], height: match[4], title: title, alt: alt }
+end
+
+def screenshot_html(tag)
+  img = parse_img_tag(tag)
+  return "" unless img
+
+  size = [img[:width] && %( width="#{attr(img[:width])}"), img[:height] && %( height="#{attr(img[:height])}")].compact.join
+  caption = img[:title] ? "\n<figcaption>#{h(img[:title])}</figcaption>" : ""
+  %(<figure class="fav-shot">
+<img src="#{attr(img[:src])}"#{size} alt="#{attr(img[:alt])}" loading="lazy" />#{caption}
+</figure>)
+end
+
 def prose_html(paragraphs, scope = nil)
   return "" if paragraphs.nil? || paragraphs.empty?
 
@@ -396,7 +457,7 @@ def render_app_detail(category, app)
 #{setapp}
 #{price}
 #{promo}
-<div class="fav-prose">#{prose_html(app.paragraphs, "app-#{app.slug}")}</div>
+<div class="fav-prose">#{screenshot_html(app.screenshot)}#{prose_html(app.paragraphs, "app-#{app.slug}")}</div>
 </article>)
 end
 

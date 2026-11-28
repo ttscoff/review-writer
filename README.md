@@ -174,3 +174,8 @@ Marked's command environment does not include the Ruby installed by mise. The sc
 Converting to OPML and back keeps the title, introduction, table of contents, heading nesting, app order, link titles, topapp badges, Setapp links, review paragraphs, YAML, and footer definitions.
 
 Blank lines that only separate paragraphs are reduced to a single blank line. A definition item's wrapped lines stay wrapped. The tags themselves appear only in the outline.
+
+## Demo
+
+
+There's an OPML file for Brett's 2026 review in this folder you can run the script against to produce Markdown and HTML outline versions.

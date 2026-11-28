@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head><title>Post Only Fixture</title></head>
+  <body>
+    <outline text="Post Only Fixture">
+      <outline text="Writing" type="heading" _note="Visible section intro.&#10;&#10;&gt; Long form only quote.&#10;{:.post-only}">
+        <outline text="Alpha" _url="https://a.example" _topapp="1" _price="$1">
+          <outline text="Visible app paragraph." _note="&gt; Post only app note.&#10;{:.post-only}" />
+          <outline text="Post only child text {:.post-only}" />
+          <outline text="Visible combined paragraph." _note="&gt; Post only combined note.&#10;{:.decorate .post-only}" />
+          <outline text="Visible underscore paragraph." _note="&gt; Post only underscore note.&#10;{:.decorate.alt .post_only}" />
+        </outline>
+      </outline>
+    </outline>
+  </body>
+</opml>

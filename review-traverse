@@ -44,7 +44,7 @@ exec "$ruby_bin" -x "$0" "$@"
 #   Section (type="heading")
 #     note: the intro under the heading
 #     App name
-#       _url, _topapp, _setapp, _price, _promo
+#       _url, _topapp, _setapp, _price, _promo, _screenshot
 #       note: @title Link title     (only when the app link has a title)
 #       child text: one definition-list paragraph, type="body"
 #   A heading with no apps keeps @section in its note and its prose as
@@ -55,6 +55,11 @@ exec "$ruby_bin" -x "$0" "$@"
 # when that paragraph is the pricing line. _promo is an optional offer line
 # after price; empty _promo is omitted. The link title stays in the note
 # as @title because the document attributes do not include a field for it.
+#
+# _screenshot holds the site's {% img ... %} tag. It is written as the first
+# definition under the app term, before the prose, and a first definition that
+# is a lone {% img %} tag is read back into _screenshot. A _screenshot set on
+# one of the app's paragraph nodes is moved up to the app the same way.
 #
 # The YAML front matter is stored raw in a >>METADATA<< node. Its title:
 # value is also the OPML document title. On the way back, the note is wrapped
@@ -83,6 +88,7 @@ TAG_LINE = /\A@(toc|section|topapp|title|setapp)\b/
 HEADING = /\A(\#{2,6})\s+(.+?)\s*\z/
 TOC_BULLET = "* Table of contents"
 TOC_IAL = /\A\{:\s*toc\s*\}\z/
+IMG_TAG = /\A\{%\s*imgd?\s.*%\}\z/m
 TOPAPP = /\{%\s*topapp\s+(\d+)\s*%\}/
 SETAPP_IAL = /\A\s*\{:\s*\.setapplink\s*\}/
 FOOTNOTE_START = /\A\[\^[^\]]+\]:/
@@ -99,6 +105,7 @@ Section = Struct.new(:name, :paragraphs, :children, keyword_init: true)
 App = Struct.new(
   :name, :url, :title, :topapp,
   :setapp_url, :setapp_label, :setapp_title,
+  :screenshot,
   :paragraphs,
   keyword_init: true
 )
@@ -291,12 +298,15 @@ def parse_app(lines, index)
     end
   end
 
+  items = items.reject { |item| item.strip.empty? }
+  screenshot = items.first.to_s.strip.match?(IMG_TAG) ? items.shift.strip : nil
   app = App.new(
     name: parsed[:name],
     url: parsed[:url],
     title: parsed[:title],
     topapp: parsed[:topapp],
-    paragraphs: items.reject { |item| item.strip.empty? }
+    screenshot: screenshot,
+    paragraphs: items
   )
   if parsed[:setapp]
     app.setapp_url = parsed[:setapp][:url]
@@ -517,6 +527,7 @@ def emit_node(node, indent)
     fields << ["_setapp", setapp] if setapp
     fields << ["_price", price] if price && !price.strip.empty?
     fields << ["_promo", promo] if promo && !promo.strip.empty?
+    fields << ["_screenshot", node.screenshot] if node.screenshot && !node.screenshot.strip.empty?
     fields << ["_note", "@title #{node.title}"] if node.title && !node.title.empty?
     outline_xml(node.name.to_s, fields, kids, indent)
   else
@@ -552,6 +563,7 @@ def tree_to_opml(root)
     attribute_def(built_in: "false", divider: "false", key: "_setapp", label: "Setapp URL", type: "url"),
     attribute_def(built_in: "false", divider: "false", key: "_price", label: "Price", type: "string"),
     attribute_def(built_in: "false", divider: "false", key: "_promo", label: "Promo", type: "string"),
+    attribute_def(built_in: "false", divider: "false", key: "_screenshot", label: "Screenshot", type: "string"),
     attribute_def(built_in: "false", divider: "true", key: divider_id, label: "Divider", type: "string"),
     attribute_def(built_in: "true", divider: "false", key: "_note", label: "Note", type: "string")
   ].join("\n")
@@ -677,6 +689,7 @@ def app_from_element(element, tags, note_paragraphs)
   paragraphs << price if !price.empty? && paragraphs.last.to_s.strip != price
   promo = element.attributes["_promo"].to_s.strip
   paragraphs << review_promo_markup(promo) if !promo.empty?
+  screenshot = screenshot_value(element)
 
   App.new(
     name: name,
@@ -686,8 +699,21 @@ def app_from_element(element, tags, note_paragraphs)
     setapp_url: setapp[:setapp_url],
     setapp_label: setapp[:setapp_label],
     setapp_title: setapp[:setapp_title],
+    screenshot: screenshot,
     paragraphs: paragraphs
   )
+end
+
+# The app's own _screenshot, or the first one set on a paragraph under it.
+def screenshot_value(element)
+  own = element.attributes["_screenshot"].to_s.strip
+  return own unless own.empty?
+
+  element.each_element("outline") do |child|
+    found = screenshot_value(child)
+    return found if found
+  end
+  nil
 end
 
 def node_from_element(element)
@@ -838,8 +864,10 @@ def emit_app(app)
   body, price = split_price(body)
   prose, definitions = body.partition { |paragraph| !definition_paragraph?(paragraph) }
   lines = [emit_term(app)]
+  screenshot = app.screenshot.to_s.strip
+  lines << emit_def_item(screenshot) unless screenshot.empty?
   if prose.empty? && (price.nil? || price.strip.empty?) && (promo.nil? || promo.strip.empty?)
-    lines << ": " if definitions.empty?
+    lines << ": " if definitions.empty? && screenshot.empty?
   else
     prose.each { |paragraph| lines << emit_def_item(paragraph) }
     lines << emit_def_item(review_price_markup(price)) if price && !price.strip.empty?
