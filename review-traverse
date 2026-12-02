@@ -430,13 +430,21 @@ PRICE_SIGNAL = /(?:\$\d|\/(?:mo\b|month\b|year\b)|one[- ]time\b|on amazon\b|on s
 
 REVIEW_PRICE_SPAN = %r{\A<span class="review-price"(?: markdown="span")?>(.*)</span>\z}m
 REVIEW_PROMO_SPAN = %r{\A<span class="review-promo"(?: markdown="span")?>(.*)</span>\z}m
+REVIEW_LINK_HTML = %r{\s*(?:&middot;\s*)?<a class="review-link" href="[^"]*">[^<]*</a>\s*\z}
 
 def unwrap_review_price(text)
-  text.to_s.strip.sub(REVIEW_PRICE_SPAN, '\1').strip
+  text.to_s.strip.sub(REVIEW_PRICE_SPAN, '\1').sub(REVIEW_LINK_HTML, "").strip
 end
 
-def review_price_markup(price)
-  %(<span class="review-price" markdown="span">#{price}</span>)
+def review_price_markup(price, url = nil)
+  parts = []
+  parts << price.strip if price && !price.strip.empty?
+  if url && !url.strip.empty?
+    parts << %(<a class="review-link" href="#{xml_escape(url.strip)}">Website</a>)
+  end
+  return nil if parts.empty?
+
+  %(<span class="review-price" markdown="span">#{parts.join(" &middot; ")}</span>)
 end
 
 def unwrap_review_promo(text)
@@ -448,6 +456,7 @@ def review_promo_markup(promo)
 end
 
 def price_paragraph?(text)
+  return true if text.to_s.strip.match?(REVIEW_PRICE_SPAN)
   line = unwrap_review_price(text)
   return false if line.empty? || definition_paragraph?(line)
   return true if line.match?(PRICE_LEAD) && line.length <= 400
@@ -863,14 +872,15 @@ def emit_app(app)
   body, promo = split_promo(app.paragraphs)
   body, price = split_price(body)
   prose, definitions = body.partition { |paragraph| !definition_paragraph?(paragraph) }
+  price_line = review_price_markup(price, app.url)
   lines = [emit_term(app)]
   screenshot = app.screenshot.to_s.strip
   lines << emit_def_item(screenshot) unless screenshot.empty?
-  if prose.empty? && (price.nil? || price.strip.empty?) && (promo.nil? || promo.strip.empty?)
+  if prose.empty? && price_line.nil? && (promo.nil? || promo.strip.empty?)
     lines << ": " if definitions.empty? && screenshot.empty?
   else
     prose.each { |paragraph| lines << emit_def_item(paragraph) }
-    lines << emit_def_item(review_price_markup(price)) if price && !price.strip.empty?
+    lines << emit_def_item(price_line) if price_line
     lines << emit_def_item(review_promo_markup(promo)) if promo && !promo.strip.empty?
   end
   blocks = [lines.join("\n")]

@@ -27,6 +27,7 @@ exec "$ruby_bin" -x "$0" "$@"
 
 # Turn {% topapp N %} into the favorites ribbon used on brettterpstra.com.
 # Ribbon and Setapp CSS lives in favorites.css, for a Marked custom style.
+#
 # Reads Markdown on STDIN and writes Markdown on STDOUT.
 
 Encoding.default_external = Encoding::UTF_8
